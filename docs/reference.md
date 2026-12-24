@@ -92,7 +92,10 @@ bundle as soon as it trips, even if the previous run wrote one a moment before.
 Each interval's scheduler p95 and I/O p99 use its own samples, and slow-sample
 lists reset at the interval boundary. A bounded histogram reports a bucket
 lower bound: it can be up to 12.5% low at nanosecond scale, so a trigger near a
-threshold can fire one interval late. Bounded userspace queues prevent unbounded
+threshold can fire one interval late. Single-shot `net` and `diagnose` reports
+use the same histogram once a connection or report exceeds 1024 samples, so
+their percentiles are bucket lower bounds in the same way after that point.
+Bounded userspace queues prevent unbounded
 memory growth; both kernel and userspace drops are counted. So does the
 recorder's accounting: it keeps counts and percentile summaries per interval,
 never a row per connection, and drops the verified-connection entry as soon as
@@ -223,7 +226,9 @@ on **both** `schema` and `command` and ignore unknown fields:
 The report envelope includes `schema`, `command`, `pid`, `duration_s`,
 `interrupted`, `process_exited`, and command-specific `data`; `process` is
 omitted when its name cannot be read. Latencies use microseconds (`_us`), rates
-use per-second units (`_per_s`), and byte counts use bytes (`_bytes`).
+use per-second units (`_per_s`), and byte counts use bytes (`_bytes`). Within a
+schema version, fields may be added but never removed, retyped, or repurposed;
+that is why a consumer can ignore fields it does not recognise.
 
 Unavailable measurements in v2 can be `null`; do not interpret `null` as zero:
 
@@ -245,7 +250,20 @@ Unavailable measurements in v2 can be `null`; do not interpret `null` as zero:
   `retransmissions_per_second`.
 - `attribution` states how many endpoints were excluded because the target
   stopped holding the socket, how many owner records the kernel dropped, and
-  how many events had no owner.
+  how many events had no owner. `attribution.untracked_endpoints` counts
+  connections that did not get a row because the endpoint table was full at
+  4096 rows; their events are still included in the run totals and aggregate
+  handshake percentiles, so `endpoints` carries at most 4096 rows. The count
+  deduplicates against the most recently seen untracked connections, itself
+  bounded at 4096 entries, so once more than 4096 untracked connections are
+  live at the same time a key can no longer be remembered and its further
+  events are counted again: the field is then an upper bound rather than a
+  count. The run totals stay exact either way.
+- Per-endpoint `samples` and `connect_samples` are exact counts. RTT and
+  handshake percentiles are exact nearest-rank for up to 1024 samples per
+  connection (and 1024 handshakes per report); beyond that they come from the
+  same bounded logarithmic histogram the recorder uses and are bucket lower
+  bounds, at most 12.5% low before rounding down to microseconds.
 - `diagnose` reports `data.measured.tcp_available` and `tcp_reason`, plus
   `net_rtt_p95_us`, `net_connect_p95_us`, `net_connects`,
   `net_connect_failures`, `retrans_per_second`. All TCP fields are `null` when
@@ -360,6 +378,23 @@ Measurement limits, all stated in the output:
 
 - RTT samples come from `tcp_probe`'s smoothed RTT, at most one per connection
   per 10 ms. `samples` counts those samples, not packets.
+- A single-shot `net` or `diagnose` report keeps a row for at most 4096
+  connections. Connections beyond that still count in `samples`,
+  `retransmissions`, `connects`, `connect_failures` and the aggregate handshake
+  percentiles, but have no row and are counted in
+  `attribution.untracked_endpoints`; the text report prints that count when it
+  is non-zero. That count deduplicates the untracked connections it remembers
+  in a set bounded at 4096 entries, so with more than 4096 untracked
+  connections live at once it is an upper bound rather than an exact count;
+  the run totals themselves stay exact. Verified-connection history is pruned
+  once a released connection no longer has a row, so memory does not follow
+  the number of connections a long run observes.
+- A connection keeps its exact RTT samples for up to 1024 samples; past that
+  they fold into a bounded logarithmic histogram, so `samples` stays an exact
+  count and `p50_us`, `p95_us` and `p99_us` become bucket lower bounds (at most
+  12.5% low, then rounded down to microseconds). The aggregate handshake
+  percentiles use the same bound at 1024 handshakes, and per-connection
+  `connect_samples` stays exact.
 - Retransmissions are counted from `tcp_retransmit_skb`; there is no
   transmitted-segment denominator, so no ratio is reported.
 - Connection setup latency covers client handshakes only. Accepted sockets

@@ -28,11 +28,14 @@ use fast_common::{
 };
 use serde_json::Value;
 
+#[cfg(test)]
+use crate::latency::SLOW_SAMPLE_COUNT;
 use crate::{
     cli::DaemonArgs,
     cpu,
     incident_contract::{self as contract, stamp},
     json::{self, Envelope, Format},
+    latency::IntervalLatency,
     process, runtime,
     trigger::{Interval, Signal, Triggers},
 };
@@ -817,78 +820,6 @@ impl Ring {
 /// corresponding sample's dispatch interval.
 pub const MEASUREMENT_SEMANTICS: &str = "New intervals use dispatch-time boundaries; shutdown drains readers while the target continues running, so final duration includes shutdown. Per-CPU perf snapshots and /proc CPU reads are not atomic; events after a reader stops are not observed. Restored history may use older semantics. Percentiles are nearest-rank over dispatched interval samples, approximated by logarithmic bucket lower bounds (at most 12.5% low in nanoseconds, then rounded down to microseconds); slow samples are actual values rounded down to microseconds. Approximation can suppress a near-threshold trigger. Queue backlog may move samples to a later interval; perf and queue loss are counted when observed, and lost samples can bias results. Perf reports only LOST records emitted by the kernel; unreported shutdown losses are not measurable. Counters saturate at u64 maximum. Empty percentiles are zero.";
 
-const HISTOGRAM_BUCKETS: usize = 504;
-
-struct IntervalLatency {
-    buckets: [u64; HISTOGRAM_BUCKETS],
-    count: u64,
-    slowest: Vec<u64>,
-    perf_lost: u64,
-    queue_lost: u64,
-}
-
-impl Default for IntervalLatency {
-    fn default() -> Self {
-        Self {
-            buckets: [0; HISTOGRAM_BUCKETS],
-            count: 0,
-            slowest: Vec::with_capacity(SLOW_SAMPLE_COUNT),
-            perf_lost: 0,
-            queue_lost: 0,
-        }
-    }
-}
-
-impl IntervalLatency {
-    fn record(&mut self, ns: u64) {
-        let index = if ns < 16 {
-            ns as usize
-        } else {
-            let shift = 63 - ns.leading_zeros() - 3;
-            16 + (shift as usize - 1) * 8 + ((ns >> shift) as usize - 8)
-        };
-        self.buckets[index] = self.buckets[index].saturating_add(1);
-        self.count = self.count.saturating_add(1);
-        let position = self.slowest.partition_point(|&value| value >= ns);
-        if position < SLOW_SAMPLE_COUNT {
-            if self.slowest.len() == SLOW_SAMPLE_COUNT {
-                self.slowest.pop();
-            }
-            self.slowest.insert(position, ns);
-        }
-    }
-
-    fn percentile_ns(&self, percentile: u64) -> u64 {
-        if self.count == 0 {
-            return 0;
-        }
-        let rank = (self.count as u128 * percentile as u128).div_ceil(100) as u64;
-        let mut seen = 0u64;
-        for (index, count) in self.buckets.iter().enumerate() {
-            seen = seen.saturating_add(*count);
-            if seen >= rank {
-                return if index < 16 {
-                    index as u64
-                } else {
-                    let offset = index - 16;
-                    (8 + (offset % 8) as u64) << (offset / 8 + 1)
-                };
-            }
-        }
-        0
-    }
-
-    fn take_snapshot(&mut self, percentile: u64) -> (u64, u64, Vec<u64>) {
-        let value = self.percentile_ns(percentile) / 1_000;
-        let count = self.count;
-        let slowest = self.slowest.iter().map(|ns| ns / 1_000).collect();
-        self.buckets.fill(0);
-        self.count = 0;
-        self.slowest.clear();
-        (value, count, slowest)
-    }
-}
-
 #[derive(Default)]
 struct RecorderScheduler(IntervalLatency);
 impl runtime::EventHandler<SchedulerLatencyEvent> for RecorderScheduler {
@@ -1342,9 +1273,6 @@ struct RecorderState {
     /// Why it was not, when it was not.
     tcp_reason: Option<String>,
 }
-
-/// How many of the slowest samples an incident bundle keeps.
-const SLOW_SAMPLE_COUNT: usize = 16;
 
 /// What a restarted recorder picked up from disk.
 #[derive(Debug, Clone, Default, PartialEq)]
