@@ -23,7 +23,7 @@ use crate::{
     cli::NetArgs,
     json::{self, Envelope, Format},
     process, runtime,
-    tcp::TcpCollector,
+    tcp::{ClosedConnections, TcpCollector},
 };
 
 pub use crate::tcp_ownership::format_address;
@@ -364,7 +364,11 @@ pub fn run(args: NetArgs) -> Result<()> {
     .context("failed to load eBPF object; run as root or grant CAP_BPF and CAP_PERFMON")?;
     attach(&mut bpf)?;
     let mut target_tids = runtime::take_target_map(&mut bpf)?;
-    let collector = Rc::new(RefCell::new(TcpCollector::new(&mut bpf, pid)?));
+    let collector = Rc::new(RefCell::new(TcpCollector::new(
+        &mut bpf,
+        pid,
+        ClosedConnections::KeepForReport,
+    )?));
     // Seed the sockets that already exist, so a process that is already
     // serving or connected is measurable without waiting for a restart.
     collector.borrow_mut().reconcile();
