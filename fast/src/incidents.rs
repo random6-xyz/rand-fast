@@ -293,6 +293,9 @@ fn read_manifest(incident: &mut Incident, manifest: &Value) {
 /// what was left out.
 struct Selection {
     shown: Vec<usize>,
+    /// Every unreadable bundle in the directory. It cannot be placed in a
+    /// window, so `--since` leaves it out, but it is still counted here;
+    /// whether it is also listed is decided by the filter.
     unreadable: usize,
     without_timestamp: usize,
 }
@@ -353,29 +356,44 @@ fn list(args: IncidentListArgs) -> Result<()> {
     match args.format.format {
         Format::Text => print!("{}", list_text(&scan, &selection, &shown, args.since)),
         Format::Json => {
-            let document = serde_json::json!({
-                "schema": SCHEMA,
-                "command": "incidents.list",
-                "directory": scan.path.display().to_string(),
-                "directory_exists": scan.present,
-                "filters": {
-                    "since_s": args.since.map(|since| since.as_secs_f64()),
-                    "limit": args.limit,
-                },
-                "count": shown.len(),
-                "total": total,
-                "unreadable_count": selection.unreadable,
-                "excluded_without_timestamp": selection.without_timestamp,
-                "incidents": shown.iter().map(|incident| list_entry(incident)).collect::<Vec<_>>(),
-                "skipped": scan.skipped.iter().map(|skipped| serde_json::json!({
-                    "name": skipped.name,
-                    "reason": skipped.reason,
-                })).collect::<Vec<_>>(),
-            });
+            let document = list_document(&scan, &selection, &shown, args.since, args.limit, total);
             print_json(&document)?;
         }
     }
     Ok(())
+}
+
+fn list_document(
+    scan: &Scan,
+    selection: &Selection,
+    shown: &[&Incident],
+    since: Option<std::time::Duration>,
+    limit: usize,
+    total: usize,
+) -> Value {
+    let unreadable_shown = shown.iter().filter(|incident| !incident.readable()).count();
+    let excluded_unreadable = selection.unreadable.saturating_sub(unreadable_shown);
+    serde_json::json!({
+        "schema": SCHEMA,
+        "command": "incidents.list",
+        "directory": scan.path.display().to_string(),
+        "directory_exists": scan.present,
+        "filters": {
+            "since_s": since.map(|since| since.as_secs_f64()),
+            "limit": limit,
+        },
+        "count": shown.len(),
+        "total": total,
+        "unreadable_count": selection.unreadable,
+        "unreadable_shown": unreadable_shown,
+        "excluded_unreadable": excluded_unreadable,
+        "excluded_without_timestamp": selection.without_timestamp,
+        "incidents": shown.iter().map(|incident| list_entry(incident)).collect::<Vec<_>>(),
+        "skipped": scan.skipped.iter().map(|skipped| serde_json::json!({
+            "name": skipped.name,
+            "reason": skipped.reason,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 fn list_entry(incident: &Incident) -> Value {
@@ -489,9 +507,11 @@ fn list_text(
         scan.path.display()
     )
     .unwrap();
+    let unreadable_shown = shown.iter().filter(|incident| !incident.readable()).count();
+    let excluded_unreadable = selection.unreadable.saturating_sub(unreadable_shown);
     let mut notes = Vec::new();
-    if selection.unreadable > 0 {
-        notes.push(format!("{} unreadable", selection.unreadable));
+    if excluded_unreadable > 0 {
+        notes.push(format!("{excluded_unreadable} unreadable"));
     }
     if selection.without_timestamp > 0 {
         notes.push(format!(
@@ -1344,6 +1364,11 @@ fn summary(args: IncidentSummaryArgs) -> Result<()> {
         .filter(|incident| incident.causes.is_empty())
         .count();
 
+    // Every count in the summary describes the window; `bundles` is the
+    // directory total. `window_bundles` is the set readable and unreadable
+    // partition, so readable + unreadable == window_bundles always holds.
+    let window_bundles = readable.len() + selection.unreadable;
+
     let mut trigger_counts: Vec<(String, u64)> = Vec::new();
     let mut cause_counts: Vec<(String, u64)> = Vec::new();
     let mut unavailable = 0u64;
@@ -1393,13 +1418,14 @@ fn summary(args: IncidentSummaryArgs) -> Result<()> {
             }
             writeln!(
                 text,
-                "Bundles: {} ({} readable, {} unreadable), {} complete, {} incomplete, {} skipped",
-                scan.incidents.len(),
+                "Bundles: {} in window ({} readable, {} unreadable), {} complete, {} incomplete, {} skipped; {} in directory",
+                window_bundles,
                 readable.len(),
                 selection.unreadable,
                 complete,
                 incomplete,
-                scan.skipped.len()
+                scan.skipped.len(),
+                scan.incidents.len()
             )
             .unwrap();
             if let (Some(oldest), Some(newest)) = (oldest, newest) {
@@ -1472,6 +1498,7 @@ fn summary(args: IncidentSummaryArgs) -> Result<()> {
                 "since_s": args.since.map(|since| since.as_secs_f64()),
                 "counts": {
                     "bundles": scan.incidents.len(),
+                    "window_bundles": window_bundles,
                     "readable": readable.len(),
                     "unreadable": selection.unreadable,
                     "complete": complete,
@@ -1642,21 +1669,14 @@ mod tests {
 
     fn document(scan: &Scan, limit: usize, since: Option<std::time::Duration>) -> Value {
         let selection = select(&scan.incidents, since);
+        let total = selection.shown.len();
         let shown: Vec<&Incident> = selection
             .shown
             .iter()
             .take(if limit == 0 { usize::MAX } else { limit })
             .map(|index| &scan.incidents[*index])
             .collect();
-        serde_json::json!({
-            "count": shown.len(),
-            "unreadable_count": selection.unreadable,
-            "excluded_without_timestamp": selection.without_timestamp,
-            "incidents": shown.iter().map(|incident| list_entry(incident)).collect::<Vec<_>>(),
-            "skipped": scan.skipped.iter().map(|skipped| serde_json::json!({
-                "name": skipped.name, "reason": skipped.reason,
-            })).collect::<Vec<_>>(),
-        })
+        list_document(scan, &selection, &shown, since, limit, total)
     }
 
     #[test]
@@ -1750,6 +1770,98 @@ mod tests {
         let doc = document(&scan, 20, None);
         assert_eq!(doc["count"], 2);
         assert_eq!(doc["excluded_without_timestamp"], 0);
+    }
+
+    #[test]
+    fn audit_list_text_does_not_call_a_shown_bundle_not_shown() {
+        let t = Temp::new();
+        write_bundle(
+            &t.0,
+            "incident-000000001000s",
+            Some(now_minus(60.0)),
+            &[("CPU contention", 60.0)],
+            true,
+        );
+        let damaged = write_bundle(
+            &t.0,
+            "incident-000000002000s",
+            Some(now_minus(30.0)),
+            &[],
+            false,
+        );
+        fs::write(damaged.join(MANIFEST), "{ not json").unwrap();
+
+        let scan = scan(&t.0).unwrap();
+        let selection = select(&scan.incidents, None);
+        let shown: Vec<&Incident> = selection
+            .shown
+            .iter()
+            .map(|index| &scan.incidents[*index])
+            .collect();
+        let text = list_text(&scan, &selection, &shown, None);
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("incident-000000002000s")),
+            "the unreadable bundle is shown as a row:\n{text}"
+        );
+        assert!(
+            !text.contains("Not shown:"),
+            "a bundle that is shown must not be called not shown:\n{text}"
+        );
+        assert!(
+            text.contains("incident-000000002000s:") && text.contains("not valid JSON"),
+            "the shown unreadable bundle still gives its reason:\n{text}"
+        );
+
+        let since = std::time::Duration::from_secs(3_600);
+        let selection = select(&scan.incidents, Some(since));
+        let shown: Vec<&Incident> = selection
+            .shown
+            .iter()
+            .map(|index| &scan.incidents[*index])
+            .collect();
+        let text = list_text(&scan, &selection, &shown, Some(since));
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with("incident-000000002000s")),
+            "with --since the unreadable bundle is left out:\n{text}"
+        );
+        assert!(
+            text.contains("Not shown: 1 unreadable"),
+            "with --since the unreadable bundle is counted as left out:\n{text}"
+        );
+    }
+
+    #[test]
+    fn audit_list_json_counts_match_the_listed_bundles() {
+        let t = Temp::new();
+        write_bundle(
+            &t.0,
+            "incident-000000001000s",
+            Some(now_minus(60.0)),
+            &[("CPU contention", 60.0)],
+            true,
+        );
+        let damaged = write_bundle(
+            &t.0,
+            "incident-000000002000s",
+            Some(now_minus(30.0)),
+            &[],
+            false,
+        );
+        fs::write(damaged.join(MANIFEST), "{ not json").unwrap();
+
+        let scan = scan(&t.0).unwrap();
+        let doc = document(&scan, 20, None);
+        assert_eq!(doc["unreadable_count"], 1);
+        assert_eq!(doc["unreadable_shown"], 1);
+        assert_eq!(doc["excluded_unreadable"], 0);
+
+        let doc = document(&scan, 20, Some(std::time::Duration::from_secs(3_600)));
+        assert_eq!(doc["unreadable_count"], 1);
+        assert_eq!(doc["unreadable_shown"], 0);
+        assert_eq!(doc["excluded_unreadable"], 1);
     }
 
     #[test]
