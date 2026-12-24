@@ -12,6 +12,10 @@
 //! - a listener address bound twice is poisoned, because an accepted
 //!   connection on it belongs to neither process provably.
 //!
+//! The bookkeeping that decides those writes lives in [`Ownership`], which
+//! holds no eBPF maps and is therefore testable against an [`Inventory`] built
+//! by hand. [`TcpCollector`] owns the maps and applies what it is told.
+//!
 //! Removing a record resets measurement for that connection: the kernel stops
 //! emitting its events, and the report shows what was measured while the
 //! target held it.
@@ -59,16 +63,60 @@ pub struct TcpCounters {
     pub pending_failed: u64,
 }
 
-/// Owns the eBPF maps that describe socket ownership.
-pub struct TcpCollector {
-    tgid: u32,
-    owners: AyaHashMap<MapData, TcpKey, TcpOwner>,
-    listeners: AyaHashMap<MapData, ListenKey, ListenOwner>,
-    stats: PerCpuArray<MapData, u64>,
-    /// Records this module seeded, so they can be removed again. Records the
-    /// kernel created are removed by the kernel on `TCP_CLOSE`.
+/// What the ownership records must be changed to after one inventory read.
+///
+/// Returned by [`Ownership::reconcile`] so the rules can be stated and tested
+/// without loading a BPF object; [`TcpCollector`] performs the writes.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MapPlan {
+    /// Owner records to write, with the record to write.
+    put_owners: Vec<(TcpKey, TcpOwner)>,
+    /// Owner records to remove: the target stopped holding the socket.
+    drop_owners: Vec<TcpKey>,
+    /// Listener records to write, owning or poisoning the address.
+    put_listeners: Vec<(ListenKey, ListenOwner)>,
+    /// Listener records to remove: the target stopped listening there.
+    drop_listeners: Vec<ListenKey>,
+}
+
+/// The listener record that marks an address as unattributable.
+fn ambiguous_owner() -> ListenOwner {
+    ListenOwner {
+        tgid: 0,
+        ambiguous: TCP_LISTENER_AMBIGUOUS,
+        _pad: [0; 3],
+    }
+}
+
+/// The listener record that attributes an accepted connection to the target.
+fn target_listener_owner(tgid: u32) -> ListenOwner {
+    ListenOwner {
+        tgid,
+        ambiguous: 0,
+        _pad: [0; 3],
+    }
+}
+
+/// The bookkeeping behind socket ownership: what was seeded, what the target
+/// holds, and what its listener addresses mean.
+///
+/// Every set here is a function of the inventory it was last reconciled with,
+/// apart from the two that are deliberately cumulative for the report
+/// (`verified` and `excluded`). That is what keeps a long-running recorder
+/// from remembering a listener that closed an hour ago: an address the target
+/// no longer listens on must not label a later outgoing connection a server,
+/// and a conflict that resolved must be attributed again.
+#[derive(Debug, Default)]
+struct Ownership {
+    /// Records this module seeded, mapped to the socket inode it saw, so they
+    /// can be removed again. Records the kernel created are removed by the
+    /// kernel on `TCP_CLOSE`.
     seeded: BTreeMap<TcpKey, u64>,
+    /// Listeners this module wrote a target owner record for.
     seeded_listeners: BTreeSet<ListenKey>,
+    /// Listener addresses bound by more than one socket, poisoned in the
+    /// kernel map because an accepted connection on them belongs to neither
+    /// process provably. Rebuilt from every inventory.
     ambiguous_listeners: BTreeSet<ListenKey>,
     /// Connection keys confirmed by a procfs read during this run, kept for
     /// the report even after the connection closes.
@@ -76,9 +124,157 @@ pub struct TcpCollector {
     /// Connections the target held at the previous reconcile.
     previously_held: BTreeSet<TcpKey>,
     /// Listener ports the target owns, used to label a connection's role.
+    /// Rebuilt from every inventory.
     listener_ports: BTreeSet<u16>,
     /// Connections removed because the target stopped holding them.
     excluded: u64,
+}
+
+impl Ownership {
+    /// Folds one inventory into the bookkeeping and says what the kernel
+    /// ownership maps must contain afterwards.
+    ///
+    /// `kernel_owner` reports whether the kernel already has an owner record
+    /// for a key. A record the kernel created carries stronger evidence than a
+    /// descriptor observation, so it is never overwritten by a seeded one. It
+    /// is a callback because the map lives in the collector.
+    fn reconcile(
+        &mut self,
+        tgid: u32,
+        inventory: &Inventory,
+        mut kernel_owner: impl FnMut(&TcpKey) -> bool,
+    ) -> MapPlan {
+        let mut plan = MapPlan::default();
+        self.reconcile_listeners(tgid, inventory, &mut plan);
+        self.reconcile_connections(tgid, inventory, &mut kernel_owner, &mut plan);
+        plan
+    }
+
+    fn reconcile_listeners(&mut self, tgid: u32, inventory: &Inventory, plan: &mut MapPlan) {
+        let held: BTreeSet<ListenKey> = inventory.listeners.iter().copied().collect();
+        // A listener record this module wrote for an address the target no
+        // longer listens on is removed. A record the kernel wrote for the
+        // target's own `listen` is removed by the kernel on close.
+        let gone: Vec<ListenKey> = self
+            .seeded_listeners
+            .iter()
+            .copied()
+            .filter(|listener| !held.contains(listener))
+            .collect();
+        for listener in gone {
+            self.seeded_listeners.remove(&listener);
+            plan.drop_listeners.push(listener);
+        }
+
+        // Both sets describe the current inventory, not the history of every
+        // inventory ever read. A stale port labels an outgoing connection
+        // `server`; a stale conflict leaves the address unattributed forever.
+        self.ambiguous_listeners = inventory.conflicting_listeners.iter().copied().collect();
+        self.listener_ports = held.iter().map(|listener| listener.port).collect();
+
+        for listener in &self.ambiguous_listeners {
+            // The address must carry the poison record, never the target's
+            // own: an accepted connection on it belongs to neither process
+            // provably. Dropping the seeded entry is what lets the listener be
+            // written again once the conflict clears.
+            self.seeded_listeners.remove(listener);
+            plan.put_listeners.push((*listener, ambiguous_owner()));
+        }
+        for listener in &inventory.listeners {
+            if self.ambiguous_listeners.contains(listener) {
+                continue;
+            }
+            if self.seeded_listeners.insert(*listener) {
+                plan.put_listeners
+                    .push((*listener, target_listener_owner(tgid)));
+            }
+        }
+    }
+
+    fn reconcile_connections(
+        &mut self,
+        tgid: u32,
+        inventory: &Inventory,
+        kernel_owner: &mut impl FnMut(&TcpKey) -> bool,
+        plan: &mut MapPlan,
+    ) {
+        let held: BTreeSet<TcpKey> = inventory
+            .held
+            .iter()
+            .filter(|socket| !socket.is_listener())
+            .map(|socket| socket.key)
+            .collect();
+        let gone: Vec<TcpKey> = self
+            .previously_held
+            .iter()
+            .copied()
+            .filter(|key| !held.contains(key))
+            .collect();
+        for key in gone {
+            self.seeded.remove(&key);
+            // A key that is still in the namespace's socket table but no
+            // longer in the target's descriptor table left the process: it was
+            // passed to another process or shared with it. A key that is gone
+            // from both simply closed, which is not an exclusion.
+            if kernel_owner(&key) && inventory.netns_keys.contains(&key) {
+                self.excluded = self.excluded.saturating_add(1);
+            }
+            plan.drop_owners.push(key);
+        }
+        self.previously_held = held;
+
+        for socket in &inventory.held {
+            self.verified.insert(socket.key);
+            if socket.is_listener() {
+                continue;
+            }
+            if self.seeded.contains_key(&socket.key) {
+                continue;
+            }
+            // A record created by the kernel carries stronger evidence than a
+            // descriptor observation, so it is never overwritten.
+            if kernel_owner(&socket.key) {
+                continue;
+            }
+            let role = if self.listener_ports.contains(&socket.key.dport) {
+                TCP_ROLE_SERVER
+            } else {
+                TCP_ROLE_CLIENT
+            };
+            let owner = TcpOwner {
+                tgid,
+                role,
+                origin: TCP_ORIGIN_SEEDED,
+                awaiting: 0,
+                _pad: 0,
+                start_ns: 0,
+                last_sample_ns: 0,
+                listener_port: if role == TCP_ROLE_SERVER {
+                    socket.key.dport
+                } else {
+                    0
+                },
+                _pad2: [0; 6],
+            };
+            self.seeded.insert(socket.key, socket.inode);
+            plan.put_owners.push((socket.key, owner));
+        }
+    }
+
+    /// Forgets a seed the kernel map refused, so the next reconcile retries
+    /// it rather than treating the record as written.
+    fn forget_seed(&mut self, key: &TcpKey) {
+        self.seeded.remove(key);
+    }
+}
+
+/// Owns the eBPF maps that describe socket ownership.
+pub struct TcpCollector {
+    tgid: u32,
+    owners: AyaHashMap<MapData, TcpKey, TcpOwner>,
+    listeners: AyaHashMap<MapData, ListenKey, ListenOwner>,
+    stats: PerCpuArray<MapData, u64>,
+    state: Ownership,
     /// Why ownership cannot be established, when procfs cannot be read.
     unavailable: Option<String>,
     /// Reads that failed after the first successful one. A transient failure
@@ -123,13 +319,7 @@ impl TcpCollector {
             owners,
             listeners,
             stats,
-            seeded: BTreeMap::new(),
-            seeded_listeners: BTreeSet::new(),
-            ambiguous_listeners: BTreeSet::new(),
-            verified: BTreeSet::new(),
-            previously_held: BTreeSet::new(),
-            listener_ports: BTreeSet::new(),
-            excluded: 0,
+            state: Ownership::default(),
             unavailable: None,
             reconcile_failures: 0,
             inventory: Inventory::default(),
@@ -148,115 +338,28 @@ impl TcpCollector {
             return;
         }
         self.unavailable = None;
-        self.seed(&inventory);
-        self.retire_missing(&inventory);
-        self.inventory = inventory;
-    }
-
-    fn seed(&mut self, inventory: &Inventory) {
-        for listener in &inventory.listeners {
-            self.listener_ports.insert(listener.port);
-        }
-        for listener in &inventory.conflicting_listeners {
-            self.listener_ports.insert(listener.port);
-            if self.ambiguous_listeners.insert(*listener) {
-                let owner = ListenOwner {
-                    tgid: 0,
-                    ambiguous: TCP_LISTENER_AMBIGUOUS,
-                    _pad: [0; 3],
-                };
-                let _ = self.listeners.insert(*listener, owner, 0);
-            }
-        }
-        for listener in &inventory.listeners {
-            let conflicting = self.ambiguous_listeners.contains(listener);
-            if conflicting {
-                continue;
-            }
-            if self.seeded_listeners.insert(*listener) {
-                let owner = ListenOwner {
-                    tgid: self.tgid,
-                    ambiguous: 0,
-                    _pad: [0; 3],
-                };
-                let _ = self.listeners.insert(*listener, owner, 0);
-            }
-        }
-        for socket in &inventory.held {
-            self.verified.insert(socket.key);
-            if socket.is_listener() {
-                continue;
-            }
-            if self.seeded.contains_key(&socket.key) {
-                continue;
-            }
-            // A record created by the kernel carries stronger evidence than a
-            // descriptor observation, so it is never overwritten.
-            if self.owners.get(&socket.key, 0).is_ok() {
-                continue;
-            }
-            let role = if self.listener_ports.contains(&socket.key.dport) {
-                TCP_ROLE_SERVER
-            } else {
-                TCP_ROLE_CLIENT
-            };
-            let owner = TcpOwner {
-                tgid: self.tgid,
-                role,
-                origin: TCP_ORIGIN_SEEDED,
-                awaiting: 0,
-                _pad: 0,
-                start_ns: 0,
-                last_sample_ns: 0,
-                listener_port: if role == TCP_ROLE_SERVER {
-                    socket.key.dport
-                } else {
-                    0
-                },
-                _pad2: [0; 6],
-            };
-            if self.owners.insert(socket.key, owner, 0).is_ok() {
-                self.seeded.insert(socket.key, socket.inode);
-            }
-        }
-    }
-
-    fn retire_missing(&mut self, inventory: &Inventory) {
-        let held: BTreeSet<TcpKey> = inventory
-            .held
-            .iter()
-            .filter(|socket| !socket.is_listener())
-            .map(|socket| socket.key)
-            .collect();
-        let gone: Vec<TcpKey> = self
-            .previously_held
-            .iter()
-            .copied()
-            .filter(|key| !held.contains(key))
-            .collect();
-        for key in gone {
-            self.seeded.remove(&key);
-            let had_record = self.owners.remove(&key).is_ok();
-            // A key that is still in the namespace's socket table but no
-            // longer in the target's descriptor table left the process: it was
-            // passed to another process or shared with it. A key that is gone
-            // from both simply closed, which is not an exclusion.
-            if had_record && inventory.netns_keys.contains(&key) {
-                self.excluded = self.excluded.saturating_add(1);
-            }
-        }
-        self.previously_held = held;
-        let held_listeners: BTreeSet<ListenKey> = inventory.listeners.iter().copied().collect();
-        let gone: Vec<ListenKey> = self
-            .seeded_listeners
-            .iter()
-            .copied()
-            .filter(|listener| !held_listeners.contains(listener))
-            .collect();
-        for listener in gone {
-            self.seeded_listeners.remove(&listener);
+        let plan = {
+            let owners = &self.owners;
+            self.state
+                .reconcile(self.tgid, &inventory, |key| owners.get(key, 0).is_ok())
+        };
+        for listener in plan.drop_listeners {
             let _ = self.listeners.remove(&listener);
         }
+        for (listener, owner) in plan.put_listeners {
+            let _ = self.listeners.insert(listener, owner, 0);
+        }
+        for key in plan.drop_owners {
+            let _ = self.owners.remove(&key);
+        }
+        for (key, owner) in plan.put_owners {
+            // A refused insert is retried on the next reconcile rather than
+            // treated as a record the kernel holds.
+            if self.owners.insert(key, owner, 0).is_err() {
+                self.state.forget_seed(&key);
+            }
+        }
+        self.inventory = inventory;
     }
 
     /// Reads and sums the per-CPU counters.
@@ -294,22 +397,265 @@ impl TcpCollector {
     /// Connections whose record was removed because the target stopped
     /// holding the descriptor.
     pub fn excluded(&self) -> u64 {
-        self.excluded
+        self.state.excluded
     }
 
     /// Listener addresses that could not be attributed.
     pub fn ambiguous_listeners(&self) -> usize {
-        self.ambiguous_listeners.len()
+        self.state.ambiguous_listeners.len()
     }
 
     /// Whether the target listens on `port`, which is how an accepted
     /// connection is told apart from an outgoing one in the report.
     pub fn is_listener_port(&self, port: u16) -> bool {
-        self.listener_ports.contains(&port)
+        self.state.listener_ports.contains(&port)
     }
 
     /// Whether the target's own socket table corroborates this connection.
     pub fn is_verified(&self, key: &TcpKey) -> bool {
-        self.verified.contains(key)
+        self.state.verified.contains(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tcp_ownership::{HeldSocket, Inventory, TCP_STATE_LISTEN};
+    use fast_common::AF_INET;
+
+    const TGID: u32 = 4242;
+
+    fn key(sport: u16, dport: u16) -> TcpKey {
+        let mut saddr = [0u8; 16];
+        let mut daddr = [0u8; 16];
+        saddr[..4].copy_from_slice(&[127, 0, 0, 1]);
+        daddr[..4].copy_from_slice(&[10, 0, 0, 2]);
+        TcpKey::new(AF_INET, saddr, sport, daddr, dport)
+    }
+
+    fn listener(port: u16) -> ListenKey {
+        ListenKey {
+            family: AF_INET,
+            port,
+            addr: [0u8; 16],
+        }
+    }
+
+    fn connection(sport: u16, dport: u16, inode: u64) -> HeldSocket {
+        HeldSocket {
+            key: key(sport, dport),
+            state: 0x01,
+            retrans: 0,
+            inode,
+        }
+    }
+
+    fn listening(key: ListenKey, inode: u64) -> HeldSocket {
+        HeldSocket {
+            key: TcpKey::new(key.family, key.addr, key.port, [0u8; 16], 0),
+            state: TCP_STATE_LISTEN,
+            retrans: 0,
+            inode,
+        }
+    }
+
+    fn inventory(held: Vec<HeldSocket>, listeners: Vec<ListenKey>) -> Inventory {
+        Inventory {
+            held,
+            listeners,
+            netns_keys: BTreeSet::new(),
+            conflicting_listeners: Vec::new(),
+            unavailable: None,
+        }
+    }
+
+    /// Reconciles against a kernel that holds no record yet, returning the
+    /// plan the collector would apply.
+    fn step(state: &mut Ownership, inventory: &Inventory) -> MapPlan {
+        state.reconcile(TGID, inventory, |_| false)
+    }
+
+    #[test]
+    fn a_conflicting_listener_is_poisoned_and_reseeding_stops() {
+        let mut state = Ownership::default();
+        let first = step(&mut state, &inventory(Vec::new(), vec![listener(8443)]));
+        assert_eq!(
+            first.put_listeners,
+            vec![(listener(8443), target_listener_owner(TGID))]
+        );
+        assert_eq!(state.ambiguous_listeners.len(), 0);
+        assert!(state.listener_ports.contains(&8443));
+
+        let mut conflicting = inventory(vec![listening(listener(8443), 7)], vec![listener(8443)]);
+        conflicting.conflicting_listeners = vec![listener(8443)];
+        let plan = step(&mut state, &conflicting);
+        assert_eq!(
+            plan.put_listeners,
+            vec![(listener(8443), ambiguous_owner())]
+        );
+        assert_eq!(state.ambiguous_listeners.len(), 1);
+        assert!(!state.seeded_listeners.contains(&listener(8443)));
+        // The port is still the target's: it does hold a listener on it.
+        assert!(state.listener_ports.contains(&8443));
+    }
+
+    #[test]
+    fn a_resolved_conflict_attributes_the_listener_again() {
+        let mut state = Ownership::default();
+        let mut conflicting = inventory(vec![listening(listener(8443), 7)], vec![listener(8443)]);
+        conflicting.conflicting_listeners = vec![listener(8443)];
+        let poisoned = step(&mut state, &conflicting);
+        assert_eq!(
+            poisoned.put_listeners,
+            vec![(listener(8443), ambiguous_owner())]
+        );
+
+        let resolved = inventory(vec![listening(listener(8443), 7)], vec![listener(8443)]);
+        let plan = step(&mut state, &resolved);
+        assert_eq!(
+            plan.put_listeners,
+            vec![(listener(8443), target_listener_owner(TGID))],
+            "the kernel keeps the poison record unless it is written again"
+        );
+        assert_eq!(state.ambiguous_listeners.len(), 0);
+    }
+
+    #[test]
+    fn a_listener_seeded_before_the_conflict_is_poisoned_then_restored() {
+        let mut state = Ownership::default();
+        let seeded = step(&mut state, &inventory(Vec::new(), vec![listener(8443)]));
+        assert_eq!(
+            seeded.put_listeners,
+            vec![(listener(8443), target_listener_owner(TGID))]
+        );
+        assert!(state.seeded_listeners.contains(&listener(8443)));
+
+        // A second process starts listening on the same address. The record
+        // the collector already wrote must be replaced, not kept.
+        let mut conflicting = inventory(Vec::new(), vec![listener(8443)]);
+        conflicting.conflicting_listeners = vec![listener(8443)];
+        let plan = step(&mut state, &conflicting);
+        assert_eq!(
+            plan.put_listeners,
+            vec![(listener(8443), ambiguous_owner())]
+        );
+
+        // The other process closes its listener. The target's own listener is
+        // written again: the seeded entry was dropped when the poison went in.
+        let resolved = inventory(Vec::new(), vec![listener(8443)]);
+        let plan = step(&mut state, &resolved);
+        assert_eq!(
+            plan.put_listeners,
+            vec![(listener(8443), target_listener_owner(TGID))]
+        );
+    }
+
+    #[test]
+    fn a_closed_listener_stops_making_later_connections_look_accepted() {
+        let mut state = Ownership::default();
+        // The target's own outbound connection to a server on port 5432,
+        // while it also has no listener of its own.
+        let outbound = inventory(vec![connection(40000, 5432, 11)], Vec::new());
+        let plan = step(&mut state, &outbound);
+        assert_eq!(plan.put_owners.len(), 1);
+        assert_eq!(
+            plan.put_owners[0].1.role, TCP_ROLE_CLIENT,
+            "a remote port the target never listened on is a client connection"
+        );
+        assert!(!state.listener_ports.contains(&5432));
+
+        // Now the target listens on 5432 and then closes the listener again.
+        let listening_on_5432 =
+            inventory(vec![listening(listener(5432), 12)], vec![listener(5432)]);
+        step(&mut state, &listening_on_5432);
+        assert!(state.listener_ports.contains(&5432));
+
+        let closed = inventory(Vec::new(), Vec::new());
+        let plan = step(&mut state, &closed);
+        assert_eq!(plan.drop_listeners, vec![listener(5432)]);
+        assert!(
+            !state.listener_ports.contains(&5432),
+            "a listener that closed must not label a later connection server"
+        );
+
+        // A new outbound connection to a remote port 5432 is a client again.
+        let later = inventory(vec![connection(40001, 5432, 13)], Vec::new());
+        let plan = step(&mut state, &later);
+        assert_eq!(plan.put_owners.len(), 1);
+        assert_eq!(plan.put_owners[0].1.role, TCP_ROLE_CLIENT);
+        assert_eq!(plan.put_owners[0].1.listener_port, 0);
+    }
+
+    #[test]
+    fn an_accepted_connection_is_a_server_while_the_listener_is_held() {
+        let mut state = Ownership::default();
+        let accepted = inventory(
+            vec![connection(50000, 5432, 21), listening(listener(5432), 20)],
+            vec![listener(5432)],
+        );
+        let plan = step(&mut state, &accepted);
+        let owner = plan
+            .put_owners
+            .iter()
+            .find(|(key, _)| key.sport == 50000)
+            .expect("the accepted connection is seeded")
+            .1;
+        assert_eq!(owner.role, TCP_ROLE_SERVER);
+        assert_eq!(owner.listener_port, 5432);
+    }
+
+    #[test]
+    fn a_kernel_created_owner_record_is_not_overwritten_by_a_seed() {
+        let mut state = Ownership::default();
+        let inventory = inventory(vec![connection(40000, 443, 31)], Vec::new());
+        let mut kernel_owner = |_key: &TcpKey| true;
+        let plan = state.reconcile(TGID, &inventory, &mut kernel_owner);
+        assert!(plan.put_owners.is_empty());
+        assert!(state.seeded.is_empty());
+        // Still verified: the descriptor corroborates what the kernel saw.
+        assert!(state.verified.contains(&key(40000, 443)));
+    }
+
+    #[test]
+    fn retiring_a_connection_counts_only_exclusions_still_in_the_namespace() {
+        let mut state = Ownership::default();
+        let held = inventory(
+            vec![connection(40000, 443, 41), connection(40001, 443, 42)],
+            Vec::new(),
+        );
+        let mut kernel_owner = |_key: &TcpKey| true;
+        let plan = state.reconcile(TGID, &held, &mut kernel_owner);
+        assert_eq!(plan.put_owners.len(), 0);
+        assert!(state.verified.contains(&key(40000, 443)));
+
+        // 40000 left the process but is still in the namespace (handed to
+        // another process); 40001 closed outright.
+        let mut after = inventory(Vec::new(), Vec::new());
+        after.netns_keys.insert(key(40000, 443));
+        let plan = state.reconcile(TGID, &after, &mut kernel_owner);
+        let dropped: BTreeSet<TcpKey> = plan.drop_owners.iter().copied().collect();
+        assert_eq!(dropped, BTreeSet::from([key(40000, 443), key(40001, 443)]));
+        assert_eq!(state.excluded, 1);
+        // The report keeps a connection the target was seen holding, even
+        // after it closes: that is what the single-shot report is built on.
+        assert!(state.verified.contains(&key(40000, 443)));
+    }
+
+    #[test]
+    fn a_seed_the_map_refused_is_retried_on_the_next_reconcile() {
+        let mut state = Ownership::default();
+        let held = inventory(vec![connection(40000, 443, 51)], Vec::new());
+        let plan = step(&mut state, &held);
+        assert_eq!(plan.put_owners.len(), 1);
+        assert!(state.seeded.contains_key(&key(40000, 443)));
+
+        // The collector reports that the write failed.
+        state.forget_seed(&key(40000, 443));
+        let plan = step(&mut state, &held);
+        assert_eq!(
+            plan.put_owners.len(),
+            1,
+            "a refused write is attempted again rather than assumed done"
+        );
     }
 }

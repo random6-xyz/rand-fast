@@ -341,7 +341,8 @@ target holds its descriptor according to `/proc/<pid>/fd` and
 kernel pointer, and the record is removed when the socket closes. An unrelated
 process, a pre-existing connection that was handed away, and an address whose
 listener has more than one owner are reported as unattributed rather than
-guessed at.
+guessed at; the address is attributed again once only one process is left
+listening on it.
 
 Measurement limits, all stated in the output:
 

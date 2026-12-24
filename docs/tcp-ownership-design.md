@@ -65,7 +65,13 @@ continues.
 - **Ambiguous listener**: when two sockets in the namespace bind the same
   address, an accepted connection on it belongs to neither process provably.
   The address is recorded as ambiguous and its connections are never
-  attributed.
+  attributed. The poison is re-derived on every reconcile, so an address whose
+  conflict clears is attributed again rather than staying unanswered for the
+  rest of the run.
+- **Listener state is current, not cumulative**: a port the target no longer
+  listens on stops marking a later connection as accepted, so an outbound
+  connection to a remote port the target used to listen on is reported as a
+  client.
 - **Shared or transferred descriptor**: a socket the target no longer holds is
   removed at the next reconcile. If the connection is still in the namespace's
   socket table, it left the process and is counted in `excluded_endpoints`.
