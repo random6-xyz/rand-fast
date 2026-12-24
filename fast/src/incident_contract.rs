@@ -118,6 +118,10 @@ pub(crate) struct Interval<'a> {
     pub at_s: f64,
     pub sched_p95_us: u64,
     pub sched_samples: u64,
+    // The same value the interval carries in `intervals.json`. Absent when
+    // process accounting was unavailable, never zero: a reader cannot tell a
+    // measured idle process from one that could not be measured otherwise.
+    pub cpu_percent: Option<f64>,
     pub io_p99_us: u64,
     pub io_samples: u64,
     pub io_unmatched: u64,

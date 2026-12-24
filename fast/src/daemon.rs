@@ -293,6 +293,7 @@ fn write_incident_documents(
             at_s: entry.at.as_secs_f64(),
             sched_p95_us: entry.sched_p95_us,
             sched_samples: entry.sched_samples,
+            cpu_percent: entry.cpu_percent,
             io_p99_us: entry.io_p99_us,
             io_samples: entry.io_samples,
             io_unmatched: entry.io_unmatched,
@@ -2755,6 +2756,70 @@ mod tests {
         );
         assert!(text.contains("io_p99"), "summary names the trigger: {text}");
         assert!(text.contains("900000"), "summary states the value: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes one bundle for `entry` and returns the manifest it produced.
+    fn bundle_manifest(dir: &std::path::Path, entry: RingEntry) -> Value {
+        let args = default_args(dir);
+        let triggers = Triggers::from_args(&args);
+        let ring = Ring::new(Duration::from_secs(60), Duration::from_secs(1));
+        let slow = SlowSamples {
+            sched_us: vec![],
+            io_us: vec![],
+        };
+        write_incident(&ring, entry, &triggers, &args, &slow).expect("write bundle");
+        let bundle = std::fs::read_dir(dir)
+            .expect("read output dir")
+            .next()
+            .expect("one bundle")
+            .expect("entry")
+            .path();
+        let manifest =
+            std::fs::read_to_string(bundle.join("manifest.json")).expect("read manifest");
+        serde_json::from_str(&manifest).expect("parse manifest")
+    }
+
+    #[test]
+    fn audit_manifest_interval_carries_measured_cpu_percent() {
+        // The reader prints "CPU usage" from the manifest's interval, so a
+        // bundle that measured the CPU usage and did not write it reads as
+        // "not measured" - and a bundle a CPU trigger fired on contradicts
+        // its own interval.
+        let dir = temp_dir("manifest_carries_cpu_percent");
+        let manifest = bundle_manifest(
+            &dir,
+            RingEntry {
+                cpu_percent: Some(37.5),
+                fired: vec![Signal::CpuUsage],
+                ..RingEntry::default()
+            },
+        );
+        assert_eq!(
+            manifest["interval"]["cpu_percent"],
+            serde_json::json!(37.5),
+            "the manifest interval must carry the CPU usage the recorder measured"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_cpu_accounting_is_null_in_the_manifest_not_zero() {
+        // A null is a measurement that could not be taken; zero would claim
+        // the process was idle over the interval.
+        let dir = temp_dir("manifest_cpu_percent_unavailable");
+        let manifest = bundle_manifest(
+            &dir,
+            RingEntry {
+                cpu_percent: None,
+                ..RingEntry::default()
+            },
+        );
+        assert!(
+            manifest["interval"]["cpu_percent"].is_null(),
+            "unavailable accounting is not zero: {}",
+            manifest["interval"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

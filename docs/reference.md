@@ -124,6 +124,13 @@ the elapsed value is what places it inside its own recording. Bundles written
 before v0.4.0 have no wall clock, and readers report it as absent rather than
 estimating it.
 
+The manifest's `interval` is the interval that tripped the trigger, in the same
+shape as an entry of `intervals.json`. From v0.4.0 it carries `cpu_percent`
+as an additive v2 field: the same value that interval has in `intervals.json`,
+and `null` when process accounting was unavailable. A bundle written before
+then has no such key; `fast incidents show` and `export` report both as "not
+measured", never as zero.
+
 ### Output and retention
 
 The default output depends on the effective user:
