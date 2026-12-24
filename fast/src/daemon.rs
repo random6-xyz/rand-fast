@@ -1030,9 +1030,6 @@ struct PreviousTick {
     totals: Cumulative,
     /// The previous successful target accounting reading.
     target_cpu: Option<(Instant, u64)>,
-    /// Set once the first tick has been recorded, so the second tick produces a
-    /// real interval instead of a difference against zero.
-    primed: bool,
 }
 
 /// Explains a configured trigger that cannot fire.
@@ -1495,21 +1492,11 @@ fn tick_with_target_cpu(
         .saturating_add(tick_started.elapsed())
         .saturating_add(*time_offset);
     let psi = crate::memory::read_psi("/proc/pressure/memory");
+    // CPU usage needs two accounting readings; on the first interval there is
+    // none to difference against, so it stays unavailable rather than zero.
+    // Every other measurement is differenced against a zero baseline, which is
+    // where the collection counters started.
     let target_cpu_percent = interval_cpu_percent(previous.target_cpu, target_cpu);
-
-    // The first tick primes target accounting and stream counters. Recorder
-    // CPU already has its own baseline at collection start and contributed to
-    // the peak above, even though this tick does not append a ring entry.
-    if !previous.primed {
-        previous.at = at;
-        previous.rss_bytes = rss_bytes;
-        previous.primed = true;
-        previous.totals = current;
-        previous.target_cpu = target_cpu;
-        *ticks = 1;
-        *peak_memory_bytes = (*peak_memory_bytes).max(rss_bytes);
-        return Ok(());
-    }
 
     let memory = rss_bytes.max(previous.rss_bytes);
 
@@ -1924,6 +1911,8 @@ mod tests {
         let dir = temp_dir("tick_read_recovery");
         let mut args = default_args(&dir);
         args.trigger_cpu = "80".parse().unwrap();
+        args.trigger_psi_some = "off".parse().unwrap();
+        args.trigger_psi_full = "off".parse().unwrap();
         let mut state = tick_test_state();
         let start = Instant::now();
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
@@ -1938,7 +1927,15 @@ mod tests {
             sample(0),
         )
         .unwrap();
-        assert_eq!(state.ring.entries().count(), 0);
+        // The first interval is recorded, but CPU accounting has no previous
+        // reading to difference against, so usage is unavailable rather than
+        // zero and the CPU trigger cannot fire on it.
+        assert_eq!(state.ring.entries().count(), 1);
+        let first = state.ring.entries().last().unwrap();
+        assert_eq!(first.cpu_percent, None);
+        assert_eq!(first.sched_samples, 10);
+        assert!(first.fired.is_empty());
+        assert_eq!(state.ticks, 1);
         tick_with_target_cpu(
             Instant::now(),
             Duration::from_secs(2),
@@ -1960,7 +1957,7 @@ mod tests {
         let entries: Vec<_> = state.ring.entries().collect();
         assert_eq!(
             entries.iter().map(|e| e.cpu_percent).collect::<Vec<_>>(),
-            vec![None, None]
+            vec![None, None, None]
         );
         assert!(entries.iter().all(|e| !e.fired.contains(&Signal::CpuUsage)));
         tick_with_target_cpu(
@@ -2173,32 +2170,39 @@ mod tests {
             }
         }
         let entries: Vec<_> = state.ring.entries().collect();
-        // The first tick establishes the CPU baseline and records no interval.
-        assert_eq!(entries.len(), 4);
-        assert!(entries[0].fired.contains(&Signal::SchedulerP95));
-        assert!(entries[0].fired.contains(&Signal::IoP99));
+        // Every tick records an interval, including the first one.
+        assert_eq!(entries.len(), 5);
+        assert!(entries[0].fired.is_empty());
         assert_eq!(
             (entries[0].sched_samples, entries[0].io_samples),
             (100, 100)
         );
+        assert!(entries[0].sched_p95_us < 10_000 && entries[0].io_p99_us < 25_000);
+        assert_eq!((entries[0].lost, entries[0].io_unmatched), (0, 0));
+        assert!(entries[1].fired.contains(&Signal::SchedulerP95));
+        assert!(entries[1].fired.contains(&Signal::IoP99));
+        assert_eq!(
+            (entries[1].sched_samples, entries[1].io_samples),
+            (100, 100)
+        );
         assert_eq!(
             (
-                entries[0].lost,
-                entries[0].queue_lost,
-                entries[0].io_unmatched
+                entries[1].lost,
+                entries[1].queue_lost,
+                entries[1].io_unmatched
             ),
             (9, 3, 1)
         );
-        assert!(entries[1].fired.is_empty());
-        assert!(entries[1].sched_p95_us < 10_000 && entries[1].io_p99_us < 25_000);
-        assert_eq!((entries[1].lost, entries[1].io_unmatched), (0, 0));
-        assert_eq!((entries[2].sched_samples, entries[2].io_samples), (0, 0));
-        assert_eq!((entries[2].sched_p95_us, entries[2].io_p99_us), (0, 0));
+        assert!(entries[2].fired.is_empty());
+        assert!(entries[2].sched_p95_us < 10_000 && entries[2].io_p99_us < 25_000);
+        assert_eq!((entries[2].lost, entries[2].io_unmatched), (0, 0));
+        assert_eq!((entries[3].sched_samples, entries[3].io_samples), (0, 0));
+        assert_eq!((entries[3].sched_p95_us, entries[3].io_p99_us), (0, 0));
         assert_eq!(
-            (entries[3].sched_samples, entries[3].io_samples),
+            (entries[4].sched_samples, entries[4].io_samples),
             (100, 100)
         );
-        assert!(entries[3].at >= Duration::from_millis(4250));
+        assert!(entries[4].at >= Duration::from_millis(4250));
         assert_eq!(state.slow_sched, vec![2_000; SLOW_SAMPLE_COUNT]);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2227,17 +2231,19 @@ mod tests {
             tcp_available: false,
             tcp_reason: None,
         };
-        let snapshot = |lost| {
+        let snapshot = |p95, lost| {
             vec![(
                 "sched",
-                serde_json::json!({"p95_us": 100_000, "samples": 5, "lost": lost}),
+                serde_json::json!({"p95_us": p95, "samples": 5, "lost": lost}),
             )]
         };
+        // The first interval is quiet: the first interval is checked like any
+        // other, so it must not be the one that trips the blocked output.
         tick(
             args.pid,
             Instant::now(),
             Duration::from_secs(0),
-            snapshot(0),
+            snapshot(1_000, 0),
             &mut state,
             &args,
         )
@@ -2246,7 +2252,7 @@ mod tests {
             args.pid,
             Instant::now(),
             Duration::from_secs(1),
-            snapshot(2),
+            snapshot(100_000, 2),
             &mut state,
             &args,
         )
@@ -2258,13 +2264,13 @@ mod tests {
             args.pid,
             Instant::now(),
             Duration::from_secs(2),
-            snapshot(2),
+            snapshot(100_000, 2),
             &mut state,
             &args,
         )
         .unwrap();
         assert_eq!(state.ring.entries().last().unwrap().lost, 0);
-        assert_eq!(state.ring.entries().count(), 2);
+        assert_eq!(state.ring.entries().count(), 3);
         assert_eq!(state.incidents.total, 0);
         assert_eq!(state.incidents.write_failures, 1);
         assert_eq!(state.incidents.skipped, 1);
@@ -2388,29 +2394,38 @@ mod tests {
             .unwrap();
         }
         let entries: Vec<_> = state.ring.entries().collect();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
         assert_eq!(
             entries[0].lost_by_stream,
+            Some(LostByStream {
+                sched: 5,
+                io: 7,
+                net: 11
+            })
+        );
+        assert_eq!(entries[0].lost, 23);
+        assert_eq!(
+            entries[1].lost_by_stream,
             Some(LostByStream {
                 sched: 3,
                 io: 5,
                 net: 13
             })
         );
-        assert_eq!(entries[0].lost, 21);
+        assert_eq!(entries[1].lost, 21);
         assert_eq!(
-            entries[1].lost_by_stream,
+            entries[2].lost_by_stream,
             Some(LostByStream {
                 sched: 1,
                 io: 0,
                 net: 2
             })
         );
-        assert_eq!(entries[1].lost, 3);
-        let json = entries[0].to_json();
+        assert_eq!(entries[2].lost, 3);
+        let json = entries[1].to_json();
         assert_eq!(json["lost_events"], 21);
         assert_eq!(json["lost_events_by_stream"]["net"], 13);
-        assert_eq!(ring_entry_from_json(&json).unwrap(), *entries[0]);
+        assert_eq!(ring_entry_from_json(&json).unwrap(), *entries[1]);
         let legacy =
             ring_entry_from_json(&serde_json::json!({"at_s": 1, "lost_events": 9})).unwrap();
         assert_eq!(legacy.lost, 9);
@@ -2439,18 +2454,18 @@ mod tests {
             .unwrap();
         }
         let entries: Vec<_> = state.ring.entries().collect();
-        assert_eq!(entries[3].lost, 50);
+        assert_eq!(entries[4].lost, 50);
         assert_eq!(
-            entries[3].lost_by_stream,
+            entries[4].lost_by_stream,
             Some(LostByStream {
                 sched: 0,
                 io: 50,
                 net: 0
             })
         );
-        assert_eq!(entries[5].lost, u64::MAX);
+        assert_eq!(entries[6].lost, u64::MAX);
         assert_eq!(
-            entries[5].lost_by_stream,
+            entries[6].lost_by_stream,
             Some(LostByStream {
                 sched: u64::MAX,
                 io: 1,
@@ -2590,14 +2605,14 @@ mod tests {
             )
             .unwrap();
         }
-        // The first interval is the baseline; the second writes the bundle and
-        // the third and fourth fall inside its cooldown.
+        // The first interval is checked like any other, so it writes the
+        // bundle and the next three fall inside its cooldown.
         assert_eq!(state.incidents.total, 1);
-        assert_eq!(state.incidents.throttled, 2);
+        assert_eq!(state.incidents.throttled, 3);
         assert_eq!(state.incidents.skipped, 0);
         assert_eq!(
             state.ring.entries().filter(|e| !e.fired.is_empty()).count(),
-            3
+            4
         );
     }
 
@@ -2619,7 +2634,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(state.incidents.total, 3);
+        assert_eq!(state.incidents.total, 4);
         assert_eq!(state.incidents.throttled, 0);
     }
 
@@ -3601,22 +3616,22 @@ mod audit_tests {
             .unwrap();
         }
         let entries: Vec<_> = state.ring.entries().collect();
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].queue_lost, 10);
-        assert_eq!(entries[0].lost, 10);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[1].queue_lost, 10);
+        assert_eq!(entries[1].lost, 10);
         assert_eq!(
-            entries[1].queue_lost, 0,
+            entries[2].queue_lost, 0,
             "the next interval must not report the same loss again"
         );
         assert_eq!(
-            entries[1].lost, 0,
+            entries[2].lost, 0,
             "the next interval must not report the same loss again"
         );
-        assert_eq!(entries[1].lost_by_stream, Some(LostByStream::default()));
-        assert_eq!(entries[2].queue_lost, 1);
-        assert_eq!(entries[2].lost, 1);
-        assert_eq!(entries[0].to_json()["queue_lost_events"], 10);
-        assert_eq!(entries[1].to_json()["queue_lost_events"], 0);
+        assert_eq!(entries[2].lost_by_stream, Some(LostByStream::default()));
+        assert_eq!(entries[3].queue_lost, 1);
+        assert_eq!(entries[3].lost, 1);
+        assert_eq!(entries[1].to_json()["queue_lost_events"], 10);
+        assert_eq!(entries[2].to_json()["queue_lost_events"], 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3907,5 +3922,149 @@ mod daemon_json_tests {
         let ring = Ring::new(Duration::from_secs(10), Duration::from_secs(1));
         let document = daemon_report(&ring, 0, 0, cooldown, "/var/lib/rand-fast/incidents");
         assert_eq!(document["incident_cooldown_ms"], 10_000);
+    }
+}
+
+/// Regression tests for issue #115: the first interval is recorded and
+/// evaluated by triggers instead of being discarded as a priming tick.
+#[cfg(test)]
+mod first_interval_tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("fast-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn state() -> RecorderState {
+        RecorderState {
+            ring: Ring::new(Duration::from_secs(60), Duration::from_secs(1)),
+            previous: PreviousTick::default(),
+            peak_cpu_pct: 0.0,
+            peak_memory_bytes: 0,
+            ticks: 0,
+            incidents: Incidents::default(),
+            incident_write_failed: false,
+            slow_sched: Vec::new(),
+            slow_io: Vec::new(),
+            restored: Restored::default(),
+            time_offset: Duration::ZERO,
+            tcp_available: false,
+            tcp_reason: None,
+        }
+    }
+
+    fn args(dir: &std::path::Path) -> DaemonArgs {
+        DaemonArgs {
+            pid: 4242,
+            duration: Duration::from_secs(1),
+            interval: Duration::from_secs(1),
+            window: Duration::from_secs(60),
+            trigger_sched_p95: "off".parse().expect("threshold"),
+            trigger_io_p99: "off".parse().expect("threshold"),
+            trigger_retrans: "off".parse().expect("threshold"),
+            trigger_psi_some: "off".parse().expect("threshold"),
+            trigger_psi_full: "off".parse().expect("threshold"),
+            trigger_cpu: "off".parse().expect("threshold"),
+            output: dir.to_path_buf(),
+            max_disk_bytes: 512 * 1024 * 1024,
+            max_incidents: None,
+            min_incident_interval: Duration::from_secs(60),
+            restore: true,
+            format: crate::cli::FormatArg {
+                format: Format::Text,
+            },
+        }
+    }
+
+    #[test]
+    fn first_interval_is_recorded_and_checked_by_triggers() {
+        // A --duration 1s --interval 1s run gets exactly one tick. It must
+        // record that interval, leave CPU usage unavailable rather than zero,
+        // and evaluate triggers on it.
+        let dir = temp_dir("first-interval-recorded");
+        let mut args = args(&dir);
+        args.trigger_sched_p95 = "10ms".parse().unwrap();
+        let mut state = state();
+        let start = Instant::now();
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
+        assert!(hz > 0);
+        tick_with_target_cpu(
+            Instant::now(),
+            Duration::from_secs(1),
+            vec![(
+                "sched",
+                serde_json::json!({"p95_us": 90_000, "samples": 100}),
+            )],
+            &mut state,
+            &args,
+            Some((start, 1000 * hz)),
+        )
+        .unwrap();
+        assert_eq!(state.ticks, 1);
+        assert_eq!(state.ring.entries().count(), 1);
+        let entry = state.ring.entries().last().unwrap();
+        assert!(entry.at >= Duration::from_secs(1));
+        assert_eq!(entry.sched_p95_us, 90_000);
+        assert_eq!(entry.sched_samples, 100);
+        assert_eq!(entry.cpu_percent, None);
+        assert!(entry.fired.contains(&Signal::SchedulerP95));
+        assert_eq!(state.incidents.total, 1);
+        assert_eq!(state.incidents.write_failures, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_json_intervals_matches_recorded_ring_entries() {
+        let dir = temp_dir("first-interval-json");
+        let args = args(&dir);
+        let mut state = state();
+        let start = Instant::now();
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
+        assert!(hz > 0);
+        for second in 1..=2u64 {
+            tick_with_target_cpu(
+                Instant::now(),
+                Duration::from_secs(second),
+                vec![("sched", serde_json::json!({"p95_us": 100, "samples": 10}))],
+                &mut state,
+                &args,
+                Some((start + Duration::from_secs(second - 1), second * hz)),
+            )
+            .unwrap();
+        }
+        assert_eq!(state.ticks, 2);
+        assert_eq!(state.ring.entries().count(), 2);
+        let document = serde_json::to_value(crate::json_payloads::daemon_json(
+            &state.ring,
+            state.peak_cpu_pct,
+            state.peak_memory_bytes,
+            0,
+            state.ticks,
+            state.incidents.total,
+            state.incidents.write_failures,
+            state.incidents.rotation_failures,
+            state.incidents.skipped,
+            effective_cooldown(&args),
+            state.incidents.throttled,
+            state.incident_write_failed,
+            &args.output.display().to_string(),
+        ))
+        .unwrap();
+        assert_eq!(
+            document["intervals"],
+            serde_json::json!(state.ring.entries().count() as u64),
+            "intervals in the JSON report must equal the ring entries actually recorded"
+        );
+        assert_eq!(
+            document["intervals_detail"].as_array().unwrap().len(),
+            state.ring.entries().count()
+        );
+        assert!(document["intervals_detail"][1]["cpu_percent"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

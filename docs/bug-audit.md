@@ -345,9 +345,58 @@ its reason and is not claimed to be left out. `summary` keeps
 both so the window counts add up. `docs/operations.md` and
 `docs/reference.md` now describe the behaviour rather than the old note.
 
+### 11. The first interval was discarded yet counted as recorded
+
+**Site:** `fast/src/daemon.rs` (`PreviousTick::primed`,
+`tick_with_target_cpu`), `fast/src/json_payloads.rs` (`daemon_json`).
+
+The first tick took a prime branch that stored `previous.totals`,
+`previous.target_cpu` and `previous.at`, set `*ticks = 1` and returned before
+the ring push and before `triggers.evaluate`. Scheduler p95, block I/O p99,
+retransmissions and PSI for the first `--interval` were measured and thrown
+away, so a `--duration 1s --interval 1s` run recorded nothing in the ring while
+the report claimed `Intervals recorded: 1` and JSON `intervals: 1`. After two
+ticks the JSON reported `intervals: 2` while the ring held one entry. Only
+process CPU usage needs a previous accounting reading to make a percentage;
+the rest of the interval needed no baseline beyond the zero the collection
+counters start at.
+
+**Reproduction:**
+`daemon::first_interval_tests::first_interval_is_recorded_and_checked_by_triggers`
+drives one tick (the whole of a `--duration 1s --interval 1s` run) with a hot
+scheduler p95 and asserts the ring has one entry, its `cpu_percent` is `None`,
+the scheduler trigger fired and an incident was written. Fails before the
+change (ring entry count 0).
+`daemon::first_interval_tests::daemon_json_intervals_matches_recorded_ring_entries`
+drives two ticks and asserts JSON `intervals` equals the ring entry count;
+fails before the change with `left: 2 right: 1` because the discarded prime
+tick was counted. The issue's evidence named these under `audit_tests` and
+`audit_tests3`; they live in `first_interval_tests` here because those module
+names collided with other work.
+
+**Fix:** the prime branch and `PreviousTick::primed` are gone, so every tick
+appends its interval to the ring and evaluates triggers on it; `ticks` is
+incremented only where an entry is pushed. Cumulative counters difference
+against the zero baseline on the first interval, and `cpu_percent` stays
+`None` because `interval_cpu_percent` has no previous accounting sample. A
+trigger can now fire on the first interval (t=1s instead of t=2s); cooldown
+and restore behaviour are unchanged because `last_written_at` still starts
+empty per run and restored entries keep their timeline offset. Existing tests
+updated to the new semantics: the priming assertions in
+`tick_baseline_and_missing_read_recovery_reach_ring_and_triggers`,
+`interval_latency_spike_recovery_empty_and_final_tick`,
+`failed_incident_writes_are_disabled_without_losing_interval_state`,
+`tick_records_all_stream_loss_deltas_and_restores_them`,
+`queue_loss_is_counted_once_not_in_every_later_interval`,
+`cooldown_throttles_duplicate_bundles_but_keeps_the_intervals` and
+`zero_cooldown_writes_every_firing_interval` now expect the first interval to
+be recorded (and the cooldown tests to throttle one more interval after it
+writes the first bundle). `docs/reference.md` documents what the first
+interval carries and that CPU usage is unavailable, not zero.
+
 ## Not reproduced
 
-### 11. Daemon restore and rotation accounting
+### 12. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -368,7 +417,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 12. TCP ownership attribution
+### 13. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.

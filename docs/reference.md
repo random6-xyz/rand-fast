@@ -94,6 +94,16 @@ bundle could contain it, so it is shortened to the window and the recorder says
 so on startup. The cooldown is per run: a restarted recorder may write one
 bundle as soon as it trips, even if the previous run wrote one a moment before.
 
+The first interval is recorded and checked by every enabled trigger like any
+other interval, so a run that lasts one `--interval` records one interval and
+can write an incident at its first tick. Its scheduler p95, block I/O p99,
+retransmissions, loss counts and PSI are measured over that first interval.
+Process CPU usage is the one signal it does not carry: a percentage needs two
+accounting readings, so `cpu_percent` is `null` on the first interval, never
+zero, and the CPU trigger cannot fire on it. `Intervals recorded` in the text
+report and `intervals` in the JSON document count the intervals actually
+recorded, including the first one.
+
 Each interval's scheduler p95 and I/O p99 use its own samples, and slow-sample
 lists reset at the interval boundary. A bounded histogram reports a bucket
 lower bound: it can be up to 12.5% low at nanosecond scale, so a trigger near a
@@ -300,6 +310,8 @@ Unavailable measurements in v2 can be `null`; do not interpret `null` as zero:
   `major_faults_per_s` are `null` when the process-accounting counters could
   not be read before or after the window; they are never the process's
   lifetime fault counts.
+- Daemon `intervals` counts the intervals actually recorded, including the
+  first interval; it never counts a tick that was not appended to the ring.
 - Daemon intervals report `tcp_available`, `tcp_reason`, `retrans` (null when
   attribution is unavailable), `io_slow`, `net_rtt_samples`,
   `net_rtt_p95_us`, `net_connect_p95_us`,
