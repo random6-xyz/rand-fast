@@ -153,18 +153,26 @@ fn ramp(value: f64, below: f64, above: f64) -> f64 {
 /// than one for a reason this signal cannot see, and the other signals pick
 /// that up.
 fn score_cpu(evidence: &Evidence) -> Option<Severity> {
-    if evidence.cpu_samples == 0 {
+    // Usage can be measured without any on-CPU samples: the recorder reads it
+    // from the target's accounting counters, while fast diagnose also has
+    // eBPF samples. Either source makes the percentage a measurement; neither
+    // leaves it unknown.
+    if !evidence.cpu_available && evidence.cpu_samples == 0 {
         return None;
     }
     let percent = evidence.cpu_percent.clamp(0.0, 100.0);
     let on_cpu_share = percent / 100.0;
+    let source = if evidence.cpu_samples > 0 {
+        format!("over {} samples", evidence.cpu_samples)
+    } else {
+        "from process accounting".to_string()
+    };
     Some(Severity {
         cause: "CPU contention",
         severity: ramp(on_cpu_share, 0.0, threshold::CPU_BUSY_SHARE),
         evidence: format!(
-            "{percent:.1}% of one CPU, so {:.0}% of wall time on CPU, over {} samples",
+            "{percent:.1}% of one CPU, so {:.0}% of wall time on CPU, {source}",
             on_cpu_share * 100.0,
-            evidence.cpu_samples
         ),
     })
 }
@@ -217,13 +225,20 @@ fn score_io(evidence: &Evidence) -> Option<Severity> {
     // Half the time spent waiting on I/O is as bad as the wait share gets,
     // but only once there are enough waits for the ratio to mean anything.
     let wait = wait_severity(evidence.offcpu_io_ratio, threshold::IO_WAIT_SHARE, evidence);
+    // An unmeasured slow count is not zero: leaving the clause out is the
+    // honest report, because a reader cannot tell "none past the threshold"
+    // from "the count was never taken" otherwise.
     let mut detail = format!(
-        "p99 {} us over {} completions, {} past the {} us threshold",
-        evidence.io_p99_us,
-        evidence.io_samples,
-        evidence.io_slow,
-        threshold::IO_P99_US
+        "p99 {} us over {} completions",
+        evidence.io_p99_us, evidence.io_samples
     );
+    if evidence.io_slow_available {
+        detail.push_str(&format!(
+            ", {} past the {} us threshold",
+            evidence.io_slow,
+            threshold::IO_P99_US
+        ));
+    }
     if evidence.offcpu_samples > 0 {
         detail.push_str(&format!(
             ", {:.0}% of {} us off-CPU waiting on I/O",
@@ -1068,6 +1083,58 @@ mod tests {
             ..one
         };
         assert_eq!(score(&many)[0].cause, "Lock contention");
+    }
+
+    #[test]
+    fn cpu_usage_measured_from_accounting_ranks_without_samples() {
+        // A recorder interval has accounting usage and no eBPF samples. The
+        // usage is a measurement and must rank; the evidence must say where
+        // it came from rather than claiming samples that were never taken.
+        let evidence = Evidence {
+            cpu_available: true,
+            cpu_samples: 0,
+            cpu_percent: 99.0,
+            ..idle()
+        };
+        let ranked = score(&evidence);
+        assert_eq!(ranked[0].cause, "CPU contention");
+        assert!(
+            ranked[0].evidence[0].contains("process accounting"),
+            "{:?}",
+            ranked[0]
+        );
+        assert!(!ranked[0].evidence[0].contains("over 0 samples"));
+    }
+
+    #[test]
+    fn unmeasured_slow_io_count_is_left_out_of_the_evidence() {
+        // The p99 alone still ranks Disk I/O, but a count that was never
+        // taken must not be printed as zero.
+        let evidence = Evidence {
+            io_samples: 30,
+            io_p99_us: 900_000,
+            ..idle()
+        };
+        let ranked = score(&evidence);
+        assert_eq!(ranked[0].cause, "Disk I/O");
+        assert!(
+            !ranked[0].evidence[0].contains("past the"),
+            "{:?}",
+            ranked[0]
+        );
+        assert!(!ranked[0].evidence[0].contains("0 past"));
+
+        let measured = Evidence {
+            io_slow: 12,
+            io_slow_available: true,
+            ..evidence
+        };
+        let ranked = score(&measured);
+        assert!(
+            ranked[0].evidence[0].contains("12 past the 10000 us threshold"),
+            "{:?}",
+            ranked[0]
+        );
     }
 
     #[test]

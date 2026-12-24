@@ -118,6 +118,9 @@ pub struct RingEntry {
     pub io_samples: u64,
     /// Target requests that could not be tracked over the interval.
     pub io_unmatched: u64,
+    /// Block I/O completions past the slow threshold over the interval,
+    /// absent for history written before the field existed.
+    pub io_slow: Option<u64>,
     /// Retransmissions over the interval, attributed to a verified socket
     /// owner. Always zero when `tcp_available` is false.
     pub retrans: u64,
@@ -129,6 +132,9 @@ pub struct RingEntry {
     /// p95 RTT over the interval, in microseconds, when a connection was
     /// measured.
     pub net_rtt_p95_us: Option<u64>,
+    /// Attributed RTT samples over the interval, absent for history written
+    /// before the field existed.
+    pub net_rtt_samples: Option<u64>,
     /// p95 client handshake over the interval, in microseconds.
     pub net_connect_p95_us: Option<u64>,
     /// Client handshakes measured over the interval.
@@ -166,10 +172,12 @@ impl RingEntry {
             "io_p99_us": self.io_p99_us,
             "io_samples": self.io_samples,
             "io_unmatched": self.io_unmatched,
+            "io_slow": self.io_slow,
             "retrans": self.tcp_available.then_some(self.retrans),
             "tcp_available": self.tcp_available,
             "tcp_reason": self.tcp_reason,
             "net_rtt_p95_us": self.net_rtt_p95_us,
+            "net_rtt_samples": self.net_rtt_samples,
             "net_connect_p95_us": self.net_connect_p95_us,
             "net_connects": self.net_connects,
             "net_connect_failures": self.net_connect_failures,
@@ -297,10 +305,12 @@ fn write_incident_documents(
             io_p99_us: entry.io_p99_us,
             io_samples: entry.io_samples,
             io_unmatched: entry.io_unmatched,
+            io_slow: entry.io_slow,
             retrans: entry.tcp_available.then_some(entry.retrans),
             tcp_available: entry.tcp_available,
             tcp_reason: entry.tcp_reason.as_deref(),
             net_rtt_p95_us: entry.net_rtt_p95_us,
+            net_rtt_samples: entry.net_rtt_samples,
             net_connect_p95_us: entry.net_connect_p95_us,
             net_connects: entry.net_connects,
             net_connect_failures: entry.net_connect_failures,
@@ -474,6 +484,7 @@ fn ring_entry_from_json(value: &Value) -> Option<RingEntry> {
         io_p99_us: number("io_p99_us").unwrap_or(0),
         io_samples: number("io_samples").unwrap_or(0),
         io_unmatched: number("io_unmatched").unwrap_or(0),
+        io_slow: number("io_slow"),
         retrans: number("retrans").unwrap_or(0),
         // A restored interval keeps its recorded availability: a v1/v2
         // interval without attribution must never be re-emitted as a fresh
@@ -487,6 +498,7 @@ fn ring_entry_from_json(value: &Value) -> Option<RingEntry> {
             .and_then(Value::as_str)
             .map(str::to_owned),
         net_rtt_p95_us: number("net_rtt_p95_us"),
+        net_rtt_samples: number("net_rtt_samples"),
         net_connect_p95_us: number("net_connect_p95_us"),
         net_connects: number("net_connects").unwrap_or(0),
         net_connect_failures: number("net_connect_failures").unwrap_or(0),
@@ -524,16 +536,30 @@ fn ring_entry_from_json(value: &Value) -> Option<RingEntry> {
 /// reasons, page fault rates or transmitted segment counts, and saying so is
 /// the difference between "nothing found" and "not looked for".
 fn diagnose_from(entry: &RingEntry, pid: u32, slow: &SlowSamples) -> Value {
+    // fast diagnose counts RTT samples and retransmissions together in
+    // net_samples, and the scorer gates the RTT term on it being nonzero.
+    // An interval written before the sample count existed still says whether
+    // an RTT was measured through its p95, so use that as a one-sample marker
+    // rather than dropping a measured slow link.
+    let rtt_samples = if entry.tcp_available {
+        entry
+            .net_rtt_samples
+            .unwrap_or_else(|| u64::from(entry.net_rtt_p95_us.is_some()))
+    } else {
+        0
+    };
     let evidence = crate::diagnose::Evidence {
         sched_samples: entry.sched_samples as usize,
         sched_p95_us: entry.sched_p95_us,
         io_samples: entry.io_samples as usize,
         io_unmatched: entry.io_unmatched,
         io_p99_us: entry.io_p99_us,
-        // The recorder knows the p99 but not how many requests crossed the
-        // slow threshold, so this signal is left out rather than guessed at.
-        io_slow: 0,
-        net_samples: entry.retrans,
+        // The recorder counts slow completions for intervals it collected.
+        // History written before the field existed has no count, and the
+        // scorer leaves the threshold clause out rather than printing zero.
+        io_slow: entry.io_slow.unwrap_or(0),
+        io_slow_available: entry.io_slow.is_some(),
+        net_samples: rtt_samples.saturating_add(entry.retrans),
         retransmissions: entry.retrans,
         tcp_available: entry.tcp_available,
         tcp_reason: entry.tcp_reason.clone(),
@@ -557,6 +583,9 @@ fn diagnose_from(entry: &RingEntry, pid: u32, slow: &SlowSamples) -> Value {
         reclaims_per_s: 0.0,
         psi_some_pct: entry.psi_some_pct.unwrap_or(0.0),
         psi_full_pct: entry.psi_full_pct.unwrap_or(0.0),
+        // The recorder does not collect on-CPU samples; usage comes from the
+        // target's accounting counters, and is scored when those were read.
+        cpu_available: entry.cpu_percent.is_some(),
         cpu_samples: 0,
         cpu_percent: entry.cpu_percent.unwrap_or_default(),
         // The recorder knows the streams' dropped-event count for the interval
@@ -841,12 +870,16 @@ impl runtime::EventHandler<SchedulerLatencyEvent> for RecorderScheduler {
 struct RecorderIo {
     latency: IntervalLatency,
     unmatched: u64,
+    slow: u64,
 }
 impl runtime::EventHandler<IoEvent> for RecorderIo {
     fn on_event(&mut self, event: IoEvent) {
         if event.op == fast_common::IO_OP_UNMATCHED {
             self.unmatched = self.unmatched.saturating_add(1);
         } else {
+            if event.latency_ns > crate::io::DEFAULT_SLOW_THRESHOLD_NS {
+                self.slow = self.slow.saturating_add(1);
+            }
             self.latency.record(event.latency_ns);
         }
     }
@@ -915,7 +948,8 @@ fn scheduler_snapshot(stats: &mut RecorderScheduler) -> Value {
 
 fn io_snapshot(stats: &mut RecorderIo) -> Value {
     let (p99_us, samples, slowest_us) = stats.latency.take_snapshot(99);
-    serde_json::json!({ "p99_us": p99_us, "samples": samples,
+    let slow = std::mem::take(&mut stats.slow);
+    serde_json::json!({ "p99_us": p99_us, "samples": samples, "slow": slow,
         "lost": stats.latency.perf_lost, "queue_lost": stats.latency.queue_lost,
         "unmatched": stats.unmatched, "slowest_us": slowest_us })
 }
@@ -961,6 +995,8 @@ struct Cumulative {
     io_p99_us: u64,
     /// Block I/O completions for this interval.
     io_samples: u64,
+    /// Block I/O completions past the slow threshold for this interval.
+    io_slow: u64,
     /// Records dropped so far.
     io_lost: u64,
     /// Target requests that could not be tracked so far.
@@ -969,6 +1005,8 @@ struct Cumulative {
     retrans: u64,
     /// RTT p95 for this interval, in microseconds.
     net_rtt_p95_us: Option<u64>,
+    /// RTT samples for this interval.
+    net_rtt_samples: u64,
     /// Client handshake p95 for this interval, in microseconds.
     net_connect_p95_us: Option<u64>,
     /// Client handshakes completed in this interval.
@@ -1420,13 +1458,16 @@ fn tick_with_target_cpu(
                 *slow_io = slowest("slowest_us");
                 current.io_p99_us = number("p99_us");
                 current.io_samples = number("samples");
+                current.io_slow = number("slow");
                 current.io_lost = number("lost");
                 current.io_unmatched = number("unmatched");
             }
             "net" => {
                 current.retrans = number("retrans");
                 current.net_lost = current.net_lost.saturating_add(number("lost"));
-                current.net_rtt_p95_us = (number("rtt_samples") > 0).then(|| number("rtt_p95_us"));
+                current.net_rtt_samples = number("rtt_samples");
+                current.net_rtt_p95_us =
+                    (current.net_rtt_samples > 0).then(|| number("rtt_p95_us"));
             }
             "conn" => {
                 current.net_lost = current.net_lost.saturating_add(number("lost"));
@@ -1502,10 +1543,12 @@ fn tick_with_target_cpu(
         io_p99_us: current.io_p99_us,
         io_samples: current.io_samples,
         io_unmatched: current.io_unmatched.saturating_sub(before.io_unmatched),
+        io_slow: Some(current.io_slow),
         retrans: current.retrans.saturating_sub(before.retrans),
         tcp_available: *tcp_available,
         tcp_reason: tcp_reason.clone(),
         net_rtt_p95_us: current.net_rtt_p95_us,
+        net_rtt_samples: Some(current.net_rtt_samples),
         net_connect_p95_us: current.net_connect_p95_us,
         net_connects: current.net_connects.saturating_sub(before.net_connects),
         net_connect_failures: current
@@ -3262,10 +3305,12 @@ mod tests {
             io_p99_us: 40,
             io_samples: 7,
             io_unmatched: 2,
+            io_slow: Some(3),
             retrans: 0,
             tcp_available: false,
             tcp_reason: None,
             net_rtt_p95_us: None,
+            net_rtt_samples: Some(0),
             net_connect_p95_us: None,
             net_connects: 0,
             net_connect_failures: 0,
@@ -3569,5 +3614,144 @@ mod audit_tests {
         assert_eq!(entries[0].to_json()["queue_lost_events"], 10);
         assert_eq!(entries[1].to_json()["queue_lost_events"], 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn diagnose(entry: &RingEntry) -> Value {
+        diagnose_from(
+            entry,
+            4242,
+            &SlowSamples {
+                sched_us: Vec::new(),
+                io_us: Vec::new(),
+            },
+        )
+    }
+
+    fn causes(diagnosis: &Value) -> &Vec<Value> {
+        diagnosis["causes"].as_array().expect("causes array")
+    }
+
+    #[test]
+    fn incident_diagnosis_scores_cpu_usage_from_accounting() {
+        // The recorder measures CPU usage from the target's accounting
+        // counters and collects no on-CPU samples. That is a measurement, not
+        // a zero, and has to rank CPU contention when the interval was busy.
+        let entry = RingEntry {
+            cpu_percent: Some(99.0),
+            ..RingEntry::default()
+        };
+        let diagnosis = diagnose(&entry);
+        let cpu = causes(&diagnosis)
+            .iter()
+            .find(|cause| cause["cause"] == "CPU contention")
+            .unwrap_or_else(|| panic!("accounting usage must rank CPU contention: {diagnosis}"));
+        let evidence = cpu["evidence"][0].as_str().expect("evidence string");
+        assert!(
+            evidence.contains("process accounting"),
+            "evidence must name accounting rather than invent samples: {evidence}"
+        );
+        assert!(!evidence.contains("over 0 samples"), "{evidence}");
+    }
+
+    #[test]
+    fn incident_diagnosis_scores_rtt_without_retransmissions() {
+        // A lossless slow link has zero retransmissions and a measured RTT.
+        // fast diagnose counts RTT samples plus retransmissions in
+        // net_samples, so the bundle must do the same instead of dropping the
+        // RTT term when no retransmission happened.
+        let entry = RingEntry {
+            tcp_available: true,
+            net_rtt_p95_us: Some(50_000),
+            retrans: 0,
+            ..RingEntry::default()
+        };
+        let diagnosis = diagnose(&entry);
+        assert!(
+            causes(&diagnosis)
+                .iter()
+                .any(|cause| cause["cause"] == "Network"),
+            "a measured slow RTT must rank Network without retransmissions: {diagnosis}"
+        );
+    }
+
+    #[test]
+    fn incident_diagnosis_does_not_claim_zero_slow_io_when_p99_is_slow() {
+        // An interval restored or built before the slow count was recorded
+        // has no count at all. Saying "0 past the threshold" would turn an
+        // unmeasured number into a measured zero.
+        let entry = RingEntry {
+            io_p99_us: 900_000,
+            io_samples: 30,
+            ..RingEntry::default()
+        };
+        let diagnosis = diagnose(&entry);
+        let io = causes(&diagnosis)
+            .iter()
+            .find(|cause| cause["cause"] == "Disk I/O")
+            .unwrap_or_else(|| panic!("a slow p99 must rank Disk I/O: {diagnosis}"));
+        let evidence = io["evidence"][0].as_str().expect("evidence string");
+        assert!(
+            !evidence.contains("0 past"),
+            "evidence claims zero slow completions though p99 is 900ms: {evidence}"
+        );
+        assert!(!evidence.contains("past the"), "{evidence}");
+    }
+
+    #[test]
+    fn incident_diagnosis_states_the_measured_slow_io_count() {
+        let entry = RingEntry {
+            io_p99_us: 900_000,
+            io_samples: 30,
+            io_slow: Some(12),
+            ..RingEntry::default()
+        };
+        let diagnosis = diagnose(&entry);
+        let io = causes(&diagnosis)
+            .iter()
+            .find(|cause| cause["cause"] == "Disk I/O")
+            .unwrap_or_else(|| panic!("a slow p99 must rank Disk I/O: {diagnosis}"));
+        let evidence = io["evidence"][0].as_str().expect("evidence string");
+        assert!(
+            evidence.contains("12 past the 10000 us threshold"),
+            "a measured slow count belongs in the evidence: {evidence}"
+        );
+    }
+
+    #[test]
+    fn incident_diagnosis_with_no_measurements_ranks_nothing() {
+        let entry = RingEntry::default();
+        let diagnosis = diagnose(&entry);
+        assert!(
+            causes(&diagnosis).is_empty(),
+            "an interval with no measurements must rank nothing: {diagnosis}"
+        );
+    }
+
+    #[test]
+    fn new_interval_measurements_round_trip_and_old_history_stays_unmeasured() {
+        let entry = RingEntry {
+            io_slow: Some(7),
+            net_rtt_samples: Some(12),
+            ..RingEntry::default()
+        };
+        let json = entry.to_json();
+        assert_eq!(json["io_slow"], serde_json::json!(7));
+        assert_eq!(json["net_rtt_samples"], serde_json::json!(12));
+        let restored = ring_entry_from_json(&json).expect("restore new interval");
+        assert_eq!(restored.io_slow, Some(7));
+        assert_eq!(restored.net_rtt_samples, Some(12));
+
+        // Bundles written before the fields existed carry neither key; they
+        // must restore as unmeasured rather than as zero.
+        let old = serde_json::json!({
+            "at_s": 1.0,
+            "io_p99_us": 900_000,
+            "io_samples": 30,
+            "net_rtt_p95_us": 50_000,
+            "tcp_available": true,
+        });
+        let restored = ring_entry_from_json(&old).expect("restore old interval");
+        assert_eq!(restored.io_slow, None);
+        assert_eq!(restored.net_rtt_samples, None);
     }
 }
