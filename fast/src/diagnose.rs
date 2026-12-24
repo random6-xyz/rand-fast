@@ -46,6 +46,10 @@ pub struct Evidence {
     pub sched_p95_us: u64,
     /// On-CPU samples collected.
     pub cpu_samples: usize,
+    /// Whether CPU usage was measured from the target's accounting counters.
+    /// A recorder interval has no on-CPU samples but does measure usage this
+    /// way, so availability cannot be inferred from cpu_samples alone.
+    pub cpu_available: bool,
     /// On-CPU usage as a percentage of one CPU.
     pub cpu_percent: f64,
     /// Block I/O completions collected.
@@ -56,6 +60,10 @@ pub struct Evidence {
     pub io_p99_us: u64,
     /// Block I/O samples above the slow threshold.
     pub io_slow: u64,
+    /// Whether io_slow was actually counted. When false the slow count is
+    /// unknown (for example, in recorder history written before the interval
+    /// carried it) and is left out of the evidence rather than printed as zero.
+    pub io_slow_available: bool,
     /// TCP events observed.
     pub net_samples: u64,
     /// Retransmissions observed, not a rate.
@@ -451,16 +459,19 @@ fn collect_evidence(
 
     let (offcpu_p50, offcpu_p95, _offcpu_p99) = offcpu.percentiles();
     let _ = offcpu_p50;
+    let cpu_percent = cpu_stats.cpu_percent();
 
     Evidence {
         sched_samples: sched.sample_count(),
         sched_p95_us: sched.summary().map_or(0, |s| s.p95_ns / 1_000),
         cpu_samples: cpu_stats.sample_count(),
-        cpu_percent: cpu_stats.cpu_percent().unwrap_or(0.0),
+        cpu_available: cpu_percent.is_some(),
+        cpu_percent: cpu_percent.unwrap_or(0.0),
         io_samples: io_stats.sample_count(),
         io_unmatched: io_stats.unmatched(),
         io_p99_us: io_stats.summary().map_or(0, |s| s.p99_ns / 1_000),
         io_slow: io_stats.slow_count(),
+        io_slow_available: true,
         net_samples: net.stats.samples() + net.stats.retrans(),
         retransmissions: net.stats.retrans(),
         tcp_available: net.available,
@@ -726,8 +737,10 @@ mod tests {
         let evidence = quiet();
         assert_eq!(evidence.sched_samples, 0);
         assert_eq!(evidence.cpu_samples, 0);
+        assert!(!evidence.cpu_available);
         assert_eq!(evidence.net_samples, 0);
         assert!(!evidence.psi_available);
+        assert!(!evidence.io_slow_available);
     }
 }
 

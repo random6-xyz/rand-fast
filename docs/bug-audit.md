@@ -233,9 +233,52 @@ exercises the real path without the manual reset.
 `Cumulative::queue_lost` documents itself as cumulative. The manual reset and
 the misleading comment are gone from the recovery test.
 
+### 8. The diagnosis inside an incident bundle ignored or invented interval measurements
+
+**Site:** `fast/src/daemon.rs` (`RingEntry`, `diagnose_from`,
+`tick_with_target_cpu`, `RecorderIo`), `fast/src/diagnose.rs` (`Evidence`),
+`fast/src/scoring.rs` (`score_cpu`, `score_io`).
+
+`daemon::diagnose_from` is documented as the same ranking `fast diagnose`
+prints, fed with the recorder's own measurements, but three inputs did not
+match what the interval measured. `cpu_samples: 0` made `scoring::score_cpu`
+return `None` even when `cpu_percent` had been measured from the target's
+accounting counters, so a `--trigger-cpu` incident had an empty `causes` list.
+`net_samples: entry.retrans` dropped the RTT term whenever no retransmission
+happened, so a lossless slow link ranked no cause. `io_slow: 0` reached the
+evidence line and printed "0 past the 10000 us threshold" for a count the
+recorder never took - the same "a zero that was never observed" class as
+entries 1 and 2.
+
+**Reproduction:**
+`daemon::audit_tests::incident_diagnosis_scores_cpu_usage_from_accounting`
+(`cpu_percent: Some(99.0)` ranked no cause),
+`incident_diagnosis_scores_rtt_without_retransmissions`
+(`net_rtt_p95_us: Some(50_000)`, `retrans: 0`, `tcp_available: true` ranked no
+cause), and `incident_diagnosis_does_not_claim_zero_slow_io_when_p99_is_slow`
+(the Disk I/O evidence said `0 past the 10000 us threshold` for a 900 ms p99
+over 30 completions). Each fails before the change and passes after.
+`incident_diagnosis_with_no_measurements_ranks_nothing` pins that the fix does
+not turn an empty interval into a cause.
+
+**Fix:** `Evidence` gains `cpu_available` and `io_slow_available` so
+availability is stated rather than inferred from a numeric zero;
+`score_cpu` accepts either on-CPU samples or measured accounting usage, and
+`score_io` leaves the slow-threshold clause out when the count is unavailable.
+`RingEntry` carries two additive v2 interval fields: `io_slow` (counted in
+`RecorderIo` against the same 10 ms threshold `fast diagnose` uses) and
+`net_rtt_samples` (the interval's attributed RTT samples).
+`diagnose_from` feeds `net_samples` the RTT samples plus retransmissions like
+`fast diagnose`, and restored intervals written before the fields existed stay
+unmeasured (`null`/`None`) instead of zero. Pinned by the reproductions above,
+`incident_diagnosis_states_the_measured_slow_io_count`,
+`new_interval_measurements_round_trip_and_old_history_stays_unmeasured`,
+`scoring::tests::cpu_usage_measured_from_accounting_ranks_without_samples`,
+and `scoring::tests::unmeasured_slow_io_count_is_left_out_of_the_evidence`.
+
 ## Not reproduced
 
-### 8. Daemon restore and rotation accounting
+### 9. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -256,7 +299,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 9. TCP ownership attribution
+### 10. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.

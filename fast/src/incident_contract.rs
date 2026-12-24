@@ -125,10 +125,14 @@ pub(crate) struct Interval<'a> {
     pub io_p99_us: u64,
     pub io_samples: u64,
     pub io_unmatched: u64,
+    // Additive v2 fields: the slow-completion count and the attributed RTT
+    // sample count are null for history written before they existed.
+    pub io_slow: Option<u64>,
     pub retrans: Option<u64>,
     pub tcp_available: bool,
     pub tcp_reason: Option<&'a str>,
     pub net_rtt_p95_us: Option<u64>,
+    pub net_rtt_samples: Option<u64>,
     pub net_connect_p95_us: Option<u64>,
     pub net_connects: u64,
     pub net_connect_failures: u64,

@@ -127,9 +127,11 @@ estimating it.
 The manifest's `interval` is the interval that tripped the trigger, in the same
 shape as an entry of `intervals.json`. From v0.4.0 it carries `cpu_percent`
 as an additive v2 field: the same value that interval has in `intervals.json`,
-and `null` when process accounting was unavailable. A bundle written before
-then has no such key; `fast incidents show` and `export` report both as "not
-measured", never as zero.
+and `null` when process accounting was unavailable. The additive v2 fields
+`io_slow` and `net_rtt_samples` travel in both the manifest interval and
+`intervals.json`, and are `null` for intervals written before they existed.
+A bundle written before such a key existed has no such key; `fast incidents
+show` and `export` report missing values as "not measured", never as zero.
 
 ### Output and retention
 
@@ -290,13 +292,21 @@ Unavailable measurements in v2 can be `null`; do not interpret `null` as zero:
   `net_rtt_p95_us`, `net_connect_p95_us`, `net_connects`,
   `net_connect_failures`, `retrans_per_second`. All TCP fields are `null` when
   attribution is unavailable, and the ranking then falls back to
-  independently measured off-CPU socket waits. `minor_faults_per_s` and
+  independently measured off-CPU socket waits. `cpu_available` says whether
+  `cpu_percent` was read from the target's accounting counters, and
+  `io_slow_available` says whether `io_slow` was counted; when the count is
+  unavailable the evidence leaves the slow-threshold clause out rather than
+  printing zero. `minor_faults_per_s` and
   `major_faults_per_s` are `null` when the process-accounting counters could
   not be read before or after the window; they are never the process's
   lifetime fault counts.
 - Daemon intervals report `tcp_available`, `tcp_reason`, `retrans` (null when
-  attribution is unavailable), `net_rtt_p95_us`, `net_connect_p95_us`,
-  `net_connects`, and `net_connect_failures`.
+  attribution is unavailable), `io_slow`, `net_rtt_samples`,
+  `net_rtt_p95_us`, `net_connect_p95_us`,
+  `net_connects`, and `net_connect_failures`. `io_slow` counts completions
+  past the same 10 ms threshold `fast diagnose` uses, and `net_rtt_samples`
+  counts attributed RTT samples; both are `null` for history written before
+  the fields existed, never zero.
   `cpu_percent` is `null` when process accounting is unavailable. A failed
   `/proc` read breaks the baseline; the next successful read starts a new one.
   CPU and retransmission triggers do not fire on `null`; values above 100 are
