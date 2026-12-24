@@ -253,7 +253,12 @@ Unavailable measurements in v2 can be `null`; do not interpret `null` as zero:
   how many events had no owner. `attribution.untracked_endpoints` counts
   connections that did not get a row because the endpoint table was full at
   4096 rows; their events are still included in the run totals and aggregate
-  handshake percentiles, so `endpoints` carries at most 4096 rows.
+  handshake percentiles, so `endpoints` carries at most 4096 rows. The count
+  deduplicates against the most recently seen untracked connections, itself
+  bounded at 4096 entries, so once more than 4096 untracked connections are
+  live at the same time a key can no longer be remembered and its further
+  events are counted again: the field is then an upper bound rather than a
+  count. The run totals stay exact either way.
 - Per-endpoint `samples` and `connect_samples` are exact counts. RTT and
   handshake percentiles are exact nearest-rank for up to 1024 samples per
   connection (and 1024 handshakes per report); beyond that they come from the
@@ -378,9 +383,12 @@ Measurement limits, all stated in the output:
   `retransmissions`, `connects`, `connect_failures` and the aggregate handshake
   percentiles, but have no row and are counted in
   `attribution.untracked_endpoints`; the text report prints that count when it
-  is non-zero. Verified-connection history is pruned once a released
-  connection no longer has a row, so memory does not follow the number of
-  connections a long run observes.
+  is non-zero. That count deduplicates the untracked connections it remembers
+  in a set bounded at 4096 entries, so with more than 4096 untracked
+  connections live at once it is an upper bound rather than an exact count;
+  the run totals themselves stay exact. Verified-connection history is pruned
+  once a released connection no longer has a row, so memory does not follow
+  the number of connections a long run observes.
 - A connection keeps its exact RTT samples for up to 1024 samples; past that
   they fold into a bounded logarithmic histogram, so `samples` stays an exact
   count and `p50_us`, `p95_us` and `p99_us` become bucket lower bounds (at most

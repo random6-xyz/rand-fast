@@ -188,6 +188,10 @@ pub struct NetStats {
     /// ownership independently of procfs. Bounded to tracked endpoints.
     created: BTreeSet<TcpKey>,
     /// Connections that did not get a row because the endpoint table was full.
+    /// Counted once per connection while its key is held in `untracked_seen`,
+    /// which holds at most `MAX_TRACKED_ENDPOINTS` keys; past that many
+    /// simultaneous untracked connections a key is no longer remembered, so
+    /// further events on it are counted again and this is an upper bound.
     untracked_endpoints: u64,
     /// Recent untracked keys, used to count each such connection once. Pruned
     /// at reconcile to keys the target still holds or just released, and
@@ -261,6 +265,10 @@ impl NetStats {
 
     /// Counts a connection that was not given a row, once while its key is
     /// still remembered. The run totals are updated by the caller regardless.
+    /// The remembered set is bounded by `MAX_TRACKED_ENDPOINTS`, so when more
+    /// untracked connections are live at once than that, a key stops being
+    /// remembered and later events on it are counted again: the count is then
+    /// an upper bound rather than an exact count.
     fn note_untracked(&mut self, key: TcpKey) {
         if self.untracked_seen.contains(&key) || self.untracked_grace.contains(&key) {
             return;
@@ -328,7 +336,10 @@ impl NetStats {
     }
 
     /// Connections that did not get a row because the endpoint table was
-    /// full. Their events are still included in every run total.
+    /// full. Their events are still included in every run total. Deduplicated
+    /// against a bounded set of recent untracked keys, so beyond
+    /// `MAX_TRACKED_ENDPOINTS` simultaneous untracked connections this is an
+    /// upper bound rather than an exact count.
     pub fn untracked_endpoints(&self) -> u64 {
         self.untracked_endpoints
     }
