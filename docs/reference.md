@@ -91,8 +91,12 @@ Each interval's scheduler p95 and I/O p99 use its own samples, and slow-sample
 lists reset at the interval boundary. A bounded histogram reports a bucket
 lower bound: it can be up to 12.5% low at nanosecond scale, so a trigger near a
 threshold can fire one interval late. Bounded userspace queues prevent unbounded
-memory growth; both kernel and userspace drops are counted. Recorder CPU and
-memory costs are reported. PSI can be unavailable, rather than zero.
+memory growth; both kernel and userspace drops are counted. So does the
+recorder's accounting: it keeps counts and percentile summaries per interval,
+never a row per connection, and drops the verified-connection entry as soon as
+the target releases the socket, so memory does not grow with the number of
+connections observed over a long run. Recorder CPU and memory costs are
+reported. PSI can be unavailable, rather than zero.
 
 An incident bundle contains `manifest.json`, `intervals.json`,
 `slow-samples.json`, `diagnosis.json`, `summary.txt`, and `complete.json`.
@@ -343,6 +347,12 @@ process, a pre-existing connection that was handed away, and an address whose
 listener has more than one owner are reported as unattributed rather than
 guessed at; the address is attributed again once only one process is left
 listening on it.
+
+A single-shot `net` or `diagnose` report keeps a connection whose owner
+was verified during the run, even after the target closes it, because that is
+what makes the samples taken while it was held readable. The flight recorder
+does not: it publishes per-interval counts, so it remembers only the sockets
+the target holds now.
 
 Measurement limits, all stated in the output:
 

@@ -97,9 +97,38 @@ stays in force when procfs cannot be read, a kernel-created owner record is
 never overwritten by a seeded one, and an exclusion is counted only when the
 key is still in the namespace table.
 
+### 4. A recorder remembered every connection it ever saw
+
+**Site:** `fast/src/tcp.rs` (`Ownership::verified`), used by
+`fast/src/daemon.rs`.
+
+`verified` gained one `TcpKey` for every socket in every inventory and never
+lost one. The single-shot `net` and `diagnose` reports need that: they publish
+a connection the target was seen holding even after it closes, which is what
+makes the samples taken while it was held readable. The recorder does not. It
+publishes per-interval counts and reads nothing from the set, and it runs for
+weeks — so on a server that churns connections it paid memory for every
+connection it had ever seen, against the rule stated above `RecorderNetwork`
+in `fast/src/daemon.rs`.
+
+**Reproduction:**
+`tcp::tests::a_recorder_forgets_a_connection_the_target_released` reconciles a
+held connection and then an inventory without it against a `DropWhenReleased`
+collector and asserts the key is gone;
+`a_single_shot_report_keeps_a_released_connection_verified` pins the old
+behaviour for `KeepForReport`. Before the change both modes kept the key, so
+the first test fails.
+
+**Fix:** `ClosedConnections` is passed to `TcpCollector::new`.
+`KeepForReport` (`net`, `diagnose`) keeps the released connection;
+`DropWhenReleased` (`daemon`) retains only the sockets the target holds right
+now, so the set is bounded by the live connection count. Listener sockets are
+no longer added to `verified` at all: they have no endpoint row to publish,
+and their addresses are tracked in `listener_ports` and the listener map.
+
 ## Not reproduced
 
-### 4. Daemon restore and rotation accounting
+### 5. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -120,7 +149,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 5. TCP ownership attribution
+### 6. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.
@@ -142,14 +171,11 @@ against hand-built inventories and exercised end to end by
 `tools/qemu-smoke.sh`'s tcp-ownership scenario; what remains untested here is
 the eBPF side of the same rules.
 
-**Known risk, not changed:** `TcpCollector::verified` (`fast/src/tcp.rs`) gains
-one key per socket seen by any reconcile and is never pruned. That is
-deliberate for a bounded diagnosis, which keeps verified connections in the
-report after they close, but a long-running `fast daemon` on a target that
-opens connections continuously will grow it without limit. Bounding it means
-deciding how long a closed connection stays in the report, which is a product
-decision rather than a defect fix, so it is recorded here instead of being
-changed silently.
+**Known risk, fixed:** `verified` (`fast/src/tcp.rs`) gained one key per
+socket seen by any reconcile and was never pruned. Keeping a closed connection
+is deliberate for a bounded diagnosis, whose report publishes what was measured
+while the target held it, but a long-running `fast daemon` grew the set without
+limit. It is bounded now; see entry 4.
 
 ## Verification
 

@@ -181,7 +181,9 @@ pub fn run(args: DiagnoseArgs) -> Result<()> {
 
     let mut target_tids = runtime::take_target_map(&mut bpf)?;
     let tcp_collector = std::rc::Rc::new(std::cell::RefCell::new(crate::tcp::TcpCollector::new(
-        &mut bpf, pid,
+        &mut bpf,
+        pid,
+        crate::tcp::ClosedConnections::KeepForReport,
     )?));
     tcp_collector.borrow_mut().reconcile();
     let mut sched_stats = stats::Statistics::default();

@@ -63,6 +63,24 @@ pub struct TcpCounters {
     pub pending_failed: u64,
 }
 
+/// How long a connection stays in the verified set after the target stops
+/// holding it.
+///
+/// The single-shot reports (`net`, `diagnose`) publish a connection they saw
+/// the target hold even after it closes: that is what makes the measurements
+/// taken while it was held readable. The flight recorder publishes per-interval
+/// counts and reads nothing from this set, so it drops a released connection
+/// instead — a recorder runs for weeks on a server that churns connections,
+/// and its memory must not grow with every connection it has ever seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosedConnections {
+    /// Kept until the run ends. Used by `net` and `diagnose`.
+    KeepForReport,
+    /// Dropped as soon as the target stops holding the socket. Used by
+    /// `daemon`.
+    DropWhenReleased,
+}
+
 /// What the ownership records must be changed to after one inventory read.
 ///
 /// Returned by [`Ownership::reconcile`] so the rules can be stated and tested
@@ -106,8 +124,10 @@ fn target_listener_owner(tgid: u32) -> ListenOwner {
 /// from remembering a listener that closed an hour ago: an address the target
 /// no longer listens on must not label a later outgoing connection a server,
 /// and a conflict that resolved must be attributed again.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Ownership {
+    /// What happens to a released connection's verified entry.
+    closed: ClosedConnections,
     /// Records this module seeded, mapped to the socket inode it saw, so they
     /// can be removed again. Records the kernel created are removed by the
     /// kernel on `TCP_CLOSE`.
@@ -118,8 +138,9 @@ struct Ownership {
     /// kernel map because an accepted connection on them belongs to neither
     /// process provably. Rebuilt from every inventory.
     ambiguous_listeners: BTreeSet<ListenKey>,
-    /// Connection keys confirmed by a procfs read during this run, kept for
-    /// the report even after the connection closes.
+    /// Connection keys a procfs read confirmed during this run. A known
+    /// connection stays verified after the target closes it unless
+    /// `closed` is [`ClosedConnections::DropWhenReleased`].
     verified: BTreeSet<TcpKey>,
     /// Connections the target held at the previous reconcile.
     previously_held: BTreeSet<TcpKey>,
@@ -131,6 +152,19 @@ struct Ownership {
 }
 
 impl Ownership {
+    fn new(closed: ClosedConnections) -> Self {
+        Self {
+            closed,
+            seeded: BTreeMap::new(),
+            seeded_listeners: BTreeSet::new(),
+            ambiguous_listeners: BTreeSet::new(),
+            verified: BTreeSet::new(),
+            previously_held: BTreeSet::new(),
+            listener_ports: BTreeSet::new(),
+            excluded: 0,
+        }
+    }
+
     /// Folds one inventory into the bookkeeping and says what the kernel
     /// ownership maps must contain afterwards.
     ///
@@ -210,6 +244,11 @@ impl Ownership {
             .copied()
             .filter(|key| !held.contains(key))
             .collect();
+        if self.closed == ClosedConnections::DropWhenReleased {
+            // Bounded by the sockets the target holds right now, not by how
+            // many it has opened since the recorder started.
+            self.verified.retain(|key| held.contains(key));
+        }
         for key in gone {
             self.seeded.remove(&key);
             // A key that is still in the namespace's socket table but no
@@ -224,10 +263,12 @@ impl Ownership {
         self.previously_held = held;
 
         for socket in &inventory.held {
-            self.verified.insert(socket.key);
             if socket.is_listener() {
+                // A listener has no endpoint row to publish; its addresses are
+                // tracked in `listener_ports` and the listener map instead.
                 continue;
             }
+            self.verified.insert(socket.key);
             if self.seeded.contains_key(&socket.key) {
                 continue;
             }
@@ -286,7 +327,10 @@ pub struct TcpCollector {
 impl TcpCollector {
     /// Takes the ownership maps out of a loaded eBPF object and points the
     /// kernel at `pid` as the owning thread group.
-    pub fn new(bpf: &mut Ebpf, pid: u32) -> anyhow::Result<Self> {
+    ///
+    /// `closed` decides whether a connection the target releases stays in the
+    /// verified set; see [`ClosedConnections`].
+    pub fn new(bpf: &mut Ebpf, pid: u32, closed: ClosedConnections) -> anyhow::Result<Self> {
         let owners = bpf
             .take_map("TCP_OWNERS")
             .context("eBPF map TCP_OWNERS is missing")?;
@@ -319,7 +363,7 @@ impl TcpCollector {
             owners,
             listeners,
             stats,
-            state: Ownership::default(),
+            state: Ownership::new(closed),
             unavailable: None,
             reconcile_failures: 0,
             inventory: Inventory::default(),
@@ -475,9 +519,17 @@ mod tests {
         state.reconcile(TGID, inventory, |_| false)
     }
 
+    fn reporting() -> Ownership {
+        Ownership::new(ClosedConnections::KeepForReport)
+    }
+
+    fn recording() -> Ownership {
+        Ownership::new(ClosedConnections::DropWhenReleased)
+    }
+
     #[test]
     fn a_conflicting_listener_is_poisoned_and_reseeding_stops() {
-        let mut state = Ownership::default();
+        let mut state = reporting();
         let first = step(&mut state, &inventory(Vec::new(), vec![listener(8443)]));
         assert_eq!(
             first.put_listeners,
@@ -501,7 +553,7 @@ mod tests {
 
     #[test]
     fn a_resolved_conflict_attributes_the_listener_again() {
-        let mut state = Ownership::default();
+        let mut state = reporting();
         let mut conflicting = inventory(vec![listening(listener(8443), 7)], vec![listener(8443)]);
         conflicting.conflicting_listeners = vec![listener(8443)];
         let poisoned = step(&mut state, &conflicting);
@@ -522,7 +574,7 @@ mod tests {
 
     #[test]
     fn a_listener_seeded_before_the_conflict_is_poisoned_then_restored() {
-        let mut state = Ownership::default();
+        let mut state = reporting();
         let seeded = step(&mut state, &inventory(Vec::new(), vec![listener(8443)]));
         assert_eq!(
             seeded.put_listeners,
@@ -552,7 +604,7 @@ mod tests {
 
     #[test]
     fn a_closed_listener_stops_making_later_connections_look_accepted() {
-        let mut state = Ownership::default();
+        let mut state = reporting();
         // The target's own outbound connection to a server on port 5432,
         // while it also has no listener of its own.
         let outbound = inventory(vec![connection(40000, 5432, 11)], Vec::new());
@@ -588,7 +640,7 @@ mod tests {
 
     #[test]
     fn an_accepted_connection_is_a_server_while_the_listener_is_held() {
-        let mut state = Ownership::default();
+        let mut state = reporting();
         let accepted = inventory(
             vec![connection(50000, 5432, 21), listening(listener(5432), 20)],
             vec![listener(5432)],
@@ -606,7 +658,7 @@ mod tests {
 
     #[test]
     fn a_kernel_created_owner_record_is_not_overwritten_by_a_seed() {
-        let mut state = Ownership::default();
+        let mut state = reporting();
         let inventory = inventory(vec![connection(40000, 443, 31)], Vec::new());
         let mut kernel_owner = |_key: &TcpKey| true;
         let plan = state.reconcile(TGID, &inventory, &mut kernel_owner);
@@ -618,7 +670,7 @@ mod tests {
 
     #[test]
     fn retiring_a_connection_counts_only_exclusions_still_in_the_namespace() {
-        let mut state = Ownership::default();
+        let mut state = reporting();
         let held = inventory(
             vec![connection(40000, 443, 41), connection(40001, 443, 42)],
             Vec::new(),
@@ -643,7 +695,7 @@ mod tests {
 
     #[test]
     fn a_seed_the_map_refused_is_retried_on_the_next_reconcile() {
-        let mut state = Ownership::default();
+        let mut state = reporting();
         let held = inventory(vec![connection(40000, 443, 51)], Vec::new());
         let plan = step(&mut state, &held);
         assert_eq!(plan.put_owners.len(), 1);
@@ -657,5 +709,48 @@ mod tests {
             1,
             "a refused write is attempted again rather than assumed done"
         );
+    }
+
+    #[test]
+    fn a_recorder_forgets_a_connection_the_target_released() {
+        let mut state = recording();
+        let held = inventory(
+            vec![connection(40000, 443, 61), connection(40001, 443, 62)],
+            Vec::new(),
+        );
+        step(&mut state, &held);
+        assert!(state.verified.contains(&key(40000, 443)));
+        assert!(state.verified.contains(&key(40001, 443)));
+
+        // 40000 closes; 40001 is still held.
+        let after = inventory(vec![connection(40001, 443, 62)], Vec::new());
+        step(&mut state, &after);
+        assert!(
+            !state.verified.contains(&key(40000, 443)),
+            "a released connection is not remembered by a long-running recorder"
+        );
+        assert!(state.verified.contains(&key(40001, 443)));
+    }
+
+    #[test]
+    fn a_single_shot_report_keeps_a_released_connection_verified() {
+        let mut state = reporting();
+        let held = inventory(vec![connection(40000, 443, 71)], Vec::new());
+        step(&mut state, &held);
+
+        let after = inventory(Vec::new(), Vec::new());
+        step(&mut state, &after);
+        assert!(
+            state.verified.contains(&key(40000, 443)),
+            "the report publishes what was measured while the target held it"
+        );
+    }
+
+    #[test]
+    fn a_listener_is_never_counted_as_a_verified_connection() {
+        let mut state = reporting();
+        let listening = inventory(vec![listening(listener(5432), 81)], vec![listener(5432)]);
+        step(&mut state, &listening);
+        assert!(state.verified.is_empty());
     }
 }

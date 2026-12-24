@@ -1120,7 +1120,13 @@ pub fn run(args: DaemonArgs) -> Result<()> {
     crate::network::attach(&mut bpf)?;
 
     let after_attach_rss = read_self_rss_bytes().unwrap_or(0);
-    let mut tcp_collector = crate::tcp::TcpCollector::new(&mut bpf, pid)?;
+    // The recorder publishes per-interval counts and never publishes a
+    // connection, so it does not keep a released one in memory.
+    let mut tcp_collector = crate::tcp::TcpCollector::new(
+        &mut bpf,
+        pid,
+        crate::tcp::ClosedConnections::DropWhenReleased,
+    )?;
     // Seed the sockets the target already holds; a recorder attached to a
     // running server would otherwise attribute nothing until it restarted.
     tcp_collector.reconcile();
