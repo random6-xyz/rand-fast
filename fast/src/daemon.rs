@@ -1245,14 +1245,16 @@ pub fn run(args: DaemonArgs) -> Result<()> {
                     &state.ring,
                     peak_cpu_pct,
                     peak_memory_bytes,
+                    after_object_rss,
                     ticks,
                     state.incidents.total,
                     state.incidents.write_failures,
                     state.incidents.rotation_failures,
                     state.incidents.skipped,
-                    args.min_incident_interval,
+                    cooldown,
                     state.incidents.throttled,
                     state.incident_write_failed,
+                    &args.output.display().to_string(),
                 ),
             ),
         );
@@ -2062,6 +2064,7 @@ mod tests {
                 &ring,
                 0.0,
                 0,
+                0,
                 1,
                 0,
                 0,
@@ -2070,6 +2073,7 @@ mod tests {
                 Duration::from_secs(60),
                 0,
                 false,
+                "",
             ),
         );
         let document = serde_json::to_value(envelope).unwrap();
@@ -3753,5 +3757,155 @@ mod audit_tests {
         let restored = ring_entry_from_json(&old).expect("restore old interval");
         assert_eq!(restored.io_slow, None);
         assert_eq!(restored.net_rtt_samples, None);
+    }
+}
+
+/// Regression tests for the daemon JSON report matching the text report.
+#[cfg(test)]
+mod daemon_json_tests {
+    use super::*;
+
+    fn entry(at_s: u64, tcp_available: bool, tcp_reason: Option<&str>) -> RingEntry {
+        RingEntry {
+            at: Duration::from_secs(at_s),
+            tcp_available,
+            tcp_reason: tcp_reason.map(str::to_owned),
+            ..RingEntry::default()
+        }
+    }
+
+    fn daemon_report(
+        ring: &Ring,
+        peak_memory_bytes: u64,
+        fixed_memory_bytes: u64,
+        cooldown: Duration,
+        output_dir: &str,
+    ) -> Value {
+        serde_json::to_value(crate::json_payloads::daemon_json(
+            ring,
+            0.0,
+            peak_memory_bytes,
+            fixed_memory_bytes,
+            1,
+            0,
+            0,
+            0,
+            0,
+            cooldown,
+            0,
+            false,
+            output_dir,
+        ))
+        .unwrap()
+    }
+
+    fn daemon_args(window: Duration, min_incident_interval: Duration) -> DaemonArgs {
+        DaemonArgs {
+            pid: 4242,
+            duration: Duration::from_secs(1),
+            interval: Duration::from_secs(1),
+            window,
+            trigger_sched_p95: "off".parse().expect("threshold"),
+            trigger_io_p99: "off".parse().expect("threshold"),
+            trigger_retrans: "off".parse().expect("threshold"),
+            trigger_psi_some: "off".parse().expect("threshold"),
+            trigger_psi_full: "off".parse().expect("threshold"),
+            trigger_cpu: "off".parse().expect("threshold"),
+            output: std::env::temp_dir().join("fast-daemon-json-report"),
+            max_disk_bytes: 512 * 1024 * 1024,
+            max_incidents: None,
+            min_incident_interval,
+            restore: true,
+            format: crate::cli::FormatArg {
+                format: Format::Text,
+            },
+        }
+    }
+
+    #[test]
+    fn daemon_json_reports_the_output_directory() {
+        let ring = Ring::new(Duration::from_secs(60), Duration::from_secs(1));
+        let document = daemon_report(
+            &ring,
+            0,
+            0,
+            Duration::from_secs(60),
+            "/var/lib/rand-fast/incidents",
+        );
+        assert_eq!(document["output_dir"], "/var/lib/rand-fast/incidents");
+    }
+
+    #[test]
+    fn daemon_json_memory_budget_excludes_the_fixed_cost() {
+        let ring = Ring::new(Duration::from_secs(60), Duration::from_secs(1));
+        let mebibyte = 1024 * 1024;
+        // The peak is well over the budget, but only the recording cost counts.
+        let within = daemon_report(
+            &ring,
+            20 * mebibyte,
+            18 * mebibyte,
+            Duration::from_secs(60),
+            "/var/lib/rand-fast/incidents",
+        );
+        assert_eq!(within["recorder_memory_bytes"], 20 * mebibyte);
+        assert_eq!(within["budget_recording_bytes"], BUDGET_RECORDING_BYTES);
+        assert_eq!(within["within_memory_budget"], true);
+
+        let over = daemon_report(
+            &ring,
+            24 * mebibyte,
+            18 * mebibyte,
+            Duration::from_secs(60),
+            "/var/lib/rand-fast/incidents",
+        );
+        assert_eq!(over["within_memory_budget"], false);
+
+        let no_fixed_cost = daemon_report(
+            &ring,
+            5 * mebibyte,
+            0,
+            Duration::from_secs(60),
+            "/var/lib/rand-fast/incidents",
+        );
+        assert_eq!(no_fixed_cost["within_memory_budget"], false);
+    }
+
+    #[test]
+    fn daemon_json_reports_tcp_availability_from_the_latest_interval() {
+        let mut ring = Ring::new(Duration::from_secs(60), Duration::from_secs(1));
+        ring.push(entry(1, false, Some("socket ownership unavailable")));
+        ring.push(entry(2, true, None));
+        let available = daemon_report(
+            &ring,
+            0,
+            0,
+            Duration::from_secs(60),
+            "/var/lib/rand-fast/incidents",
+        );
+        assert_eq!(available["tcp_available"], true);
+        assert!(available["tcp_reason"].is_null());
+
+        let mut ring = Ring::new(Duration::from_secs(60), Duration::from_secs(1));
+        ring.push(entry(1, true, None));
+        ring.push(entry(2, false, Some("socket ownership unavailable")));
+        let unavailable = daemon_report(
+            &ring,
+            0,
+            0,
+            Duration::from_secs(60),
+            "/var/lib/rand-fast/incidents",
+        );
+        assert_eq!(unavailable["tcp_available"], false);
+        assert_eq!(unavailable["tcp_reason"], "socket ownership unavailable");
+    }
+
+    #[test]
+    fn daemon_json_reports_the_effective_cooldown() {
+        let args = daemon_args(Duration::from_secs(10), Duration::from_secs(60));
+        let cooldown = effective_cooldown(&args);
+        assert_eq!(cooldown, Duration::from_secs(10));
+        let ring = Ring::new(Duration::from_secs(10), Duration::from_secs(1));
+        let document = daemon_report(&ring, 0, 0, cooldown, "/var/lib/rand-fast/incidents");
+        assert_eq!(document["incident_cooldown_ms"], 10_000);
     }
 }

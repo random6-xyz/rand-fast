@@ -275,10 +275,37 @@ unmeasured (`null`/`None`) instead of zero. Pinned by the reproductions above,
 `new_interval_measurements_round_trip_and_old_history_stays_unmeasured`,
 `scoring::tests::cpu_usage_measured_from_accounting_ranks_without_samples`,
 and `scoring::tests::unmeasured_slow_io_count_is_left_out_of_the_evidence`.
+### 9. The daemon JSON report disagreed with the text report
+
+**Site:** `fast/src/json_payloads.rs` (`daemon_json`), `fast/src/daemon.rs` (`run`).
+
+`daemon_json` left `output_dir` empty, compared the process peak RSS against
+`BUDGET_RECORDING_BYTES` even though that budget excludes the fixed program and
+loader cost, took `tcp_available`/`tcp_reason` from the oldest ring entry, and
+`run` passed `args.min_incident_interval` instead of `effective_cooldown(&args)`.
+A run with restored history could therefore report stale TCP attribution, always
+claim `within_memory_budget: false` and an empty output directory, and report a
+cooldown longer than the window that actually applied, contradicting the text
+report from the same run.
+
+**Reproduction:**
+`daemon::daemon_json_tests::daemon_json_reports_the_output_directory`,
+`daemon_json_memory_budget_excludes_the_fixed_cost`,
+`daemon_json_reports_tcp_availability_from_the_latest_interval`, and
+`daemon_json_reports_the_effective_cooldown`. Each fails before the change: the
+output directory is `""`, a 20 MiB peak with an 18 MiB fixed cost is reported
+outside the 4 MiB recording budget, the oldest interval's TCP state wins over
+the newest, and the configured cooldown is reported when it is clamped to the
+window.
+
+**Fix:** `run` passes `args.output`, `after_object_rss` (so `daemon_json`
+compares `peak - fixed` against `BUDGET_RECORDING_BYTES`, matching the text
+report) and the effective cooldown; `daemon_json` reads TCP availability from
+`ring.entries().next_back()`. Field names and meanings are unchanged.
 
 ## Not reproduced
 
-### 9. Daemon restore and rotation accounting
+### 10. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -299,7 +326,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 10. TCP ownership attribution
+### 11. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.
