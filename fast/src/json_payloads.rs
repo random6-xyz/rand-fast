@@ -249,7 +249,8 @@ pub struct DaemonJson {
     pub recorder_memory_bytes: u64,
     /// Documented memory budget, in bytes, for the ongoing recording.
     pub budget_recording_bytes: u64,
-    /// True when the peak resident set stayed inside the budget.
+    /// True when the peak recording cost, which excludes the fixed program and
+    /// loader footprint, stayed inside the budget.
     pub within_memory_budget: bool,
     /// Where incidents are written.
     pub output_dir: String,
@@ -279,6 +280,7 @@ pub fn daemon_json(
     ring: &crate::daemon::Ring,
     peak_cpu_pct: f64,
     peak_memory_bytes: u64,
+    fixed_memory_bytes: u64,
     ticks: u64,
     incidents_written: u64,
     incident_write_failures: u64,
@@ -287,9 +289,11 @@ pub fn daemon_json(
     incident_cooldown: Duration,
     incidents_throttled: u64,
     incident_writes_disabled: bool,
+    output_dir: &str,
 ) -> DaemonJson {
     let window = ring.window();
     let entry = ring.entries().next();
+    let latest = ring.entries().next_back();
     let interval = entry.map_or(Duration::from_secs(1), |e| {
         e.at.checked_sub(Duration::ZERO)
             .map_or(Duration::from_secs(1), |_| {
@@ -300,8 +304,8 @@ pub fn daemon_json(
             })
     });
     DaemonJson {
-        tcp_available: entry.is_some_and(|entry| entry.tcp_available),
-        tcp_reason: entry.and_then(|entry| entry.tcp_reason.clone()),
+        tcp_available: latest.is_some_and(|entry| entry.tcp_available),
+        tcp_reason: latest.and_then(|entry| entry.tcp_reason.clone()),
         ran_s: ring.entries().last().map_or(0.0, |e| e.at.as_secs_f64()),
         window_s: window.as_secs_f64(),
         interval_s: interval.as_secs_f64(),
@@ -312,8 +316,9 @@ pub fn daemon_json(
         within_cpu_budget: peak_cpu_pct <= crate::daemon::BUDGET_CPU_PCT,
         recorder_memory_bytes: peak_memory_bytes,
         budget_recording_bytes: crate::daemon::BUDGET_RECORDING_BYTES,
-        within_memory_budget: peak_memory_bytes <= crate::daemon::BUDGET_RECORDING_BYTES,
-        output_dir: String::new(),
+        within_memory_budget: peak_memory_bytes.saturating_sub(fixed_memory_bytes)
+            <= crate::daemon::BUDGET_RECORDING_BYTES,
+        output_dir: output_dir.to_owned(),
         incidents_written,
         incident_write_failures,
         incident_rotation_failures,
