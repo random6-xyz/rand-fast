@@ -184,7 +184,7 @@ not load eBPF, and need only filesystem read access, so a root-owned recording
 can be inspected with `sudo` and a user's own recording without it.
 
 ```bash
-sudo fast incidents list                       # newest first, with what was skipped
+sudo fast incidents list                       # newest first, with what was left out
 sudo fast incidents list --since 24h --limit 5
 sudo fast incidents show latest                # one bundle in full
 sudo fast incidents summary --since 7days      # aggregate over the window
@@ -320,11 +320,17 @@ Incident reader documents use v3 and do not follow the report envelope: they
 describe a directory or a bundle, not a process run. They embed the bundle's
 own documents verbatim (raw JSON, not a re-serialization) so a consumer reads
 exactly what the recorder wrote. `incidents.list` reports `directory_exists`,
-the applied filters, `count`/`total`, `unreadable_count`,
-`excluded_without_timestamp`, and a `skipped` list with a reason per entry.
-`incidents.show` reports the file list, the missing files, and the documents.
-`incidents.summary` reports counts, the observed time range, trigger and
-top-cause counts, and `share_of: "readable bundles"` for its shares.
+the applied filters, `count`/`total`, `unreadable_count` (every unreadable
+bundle in the directory), `unreadable_shown` (how many are in the returned
+`incidents` list), `excluded_unreadable` (how many were left out, matching the
+text "Not shown" note), `excluded_without_timestamp`, and a `skipped` list with
+a reason per entry. `incidents.show` reports the file list, the missing files,
+and the documents. `incidents.summary` reports counts, the observed time range,
+trigger and top-cause counts, and `share_of: "readable bundles"` for its
+shares. `counts.bundles` is the directory total; `counts.window_bundles` is the
+set `counts.readable` and `counts.unreadable` partition, so
+`readable + unreadable == window_bundles` always holds (and equals `bundles`
+when no `--since` is used).
 
 Incident `manifest.json`, `complete.json`, and `diagnosis.json` use v2;
 `intervals.json` is an array identified by the manifest's schema. The recorder

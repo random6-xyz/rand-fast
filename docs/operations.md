@@ -62,12 +62,20 @@ sudo fast incidents summary --since 24h
 sudo fast incidents export latest --format markdown --output incident.md
 ```
 
-`list` prints one row per incident, newest first, and states what it left out:
-unreadable bundles, entries that are not bundles, and, when `--since` is used,
-bundles that carry no recorded time. `show` prints one bundle in full. `export`
-writes the bundle's own `summary.txt` (or a generated report when it is
-missing) to a file or to standard output; it refuses to overwrite an existing
-file without `--force`.
+`list` prints one row per incident, newest first. A bundle whose manifest cannot
+be parsed is still listed, marked `unreadable` in the `COMPLETE` column, with
+the reason it could not be parsed printed beneath the table. The "Not shown"
+note counts only what was actually left out: unreadable bundles excluded by
+`--since` (or past `--limit`), entries that are not bundles, and, when `--since`
+is used, bundles that carry no recorded time. `show` prints one bundle in full.
+`export` writes the bundle's own `summary.txt` (or a generated report when it
+is missing) to a file or to standard output; it refuses to overwrite an
+existing file without `--force`.
+
+`summary` counts the bundles in the `--since` window. Its `Bundles:` line states
+the window total (readable plus unreadable) and the directory total, so the
+window counts always add up; without `--since` the window is the whole
+directory.
 
 Read commands never need eBPF and never write to the incident directory. They
 require only the file permissions to read it, so a root-owned production

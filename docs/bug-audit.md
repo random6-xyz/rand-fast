@@ -303,9 +303,51 @@ compares `peak - fixed` against `BUDGET_RECORDING_BYTES`, matching the text
 report) and the effective cooldown; `daemon_json` reads TCP availability from
 `ring.entries().next_back()`. Field names and meanings are unchanged.
 
+### 10. The incident reader counted what it was not showing
+
+**Site:** `fast/src/incidents.rs` (`Selection`, `select`, `list_text`,
+`list_document`), `fast/src/incidents.rs` (`summary`),
+`docs/operations.md`.
+
+`select` counted every unreadable bundle in `selection.unreadable` and,
+without `--since`, also pushed it into `shown`. `list_text` printed a row
+for the bundle and then turned `selection.unreadable` into
+`Not shown: N unreadable`, so one report claimed the bundle was both shown and
+not shown. With `--since` the bundle really is excluded and the note was
+right, so the sentence depended on a flag. `docs/operations.md` described the
+note rather than what the code did.
+
+`summary --since` mixed two sets: `bundles` was `scan.incidents.len()` (the
+whole directory) while `readable`, `complete` and `incomplete` were
+window-scoped and `unreadable` was `selection.unreadable`, so
+`readable + unreadable != bundles` whenever an older readable bundle fell
+outside the window.
+
+**Reproduction:**
+`incidents::tests::audit_list_text_does_not_call_a_shown_bundle_not_shown`
+builds a directory with one readable and one unreadable bundle; without
+`--since` the text listed the unreadable row and still printed
+`Not shown: 1 unreadable`, and
+`incidents::tests::audit_list_json_counts_match_the_listed_bundles` pinned
+the JSON counts. `fast/tests/audit_summary_counts.rs::audit_summary_counts_add_up_with_since`
+runs `incidents summary --since 5m` on one old readable, one recent readable
+and one unreadable bundle: the text line said `Bundles: 3 (1 readable, 1
+unreadable)` and the JSON `counts` could not describe the window. Both fail
+before the change, pass after.
+
+**Fix:** `list` counts only unreadable bundles that were not shown for the
+`Not shown` note (`unreadable_shown` and `excluded_unreadable` in the
+additive v3 fields; `unreadable_count` still counts every unreadable bundle
+in the directory). A shown unreadable bundle is listed as `unreadable` with
+its reason and is not claimed to be left out. `summary` keeps
+`counts.bundles` as the directory total and adds the additive
+`counts.window_bundles` (`readable + unreadable`); the text line prints
+both so the window counts add up. `docs/operations.md` and
+`docs/reference.md` now describe the behaviour rather than the old note.
+
 ## Not reproduced
 
-### 10. Daemon restore and rotation accounting
+### 11. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -326,7 +368,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 11. TCP ownership attribution
+### 12. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.
