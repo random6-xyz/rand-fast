@@ -7,7 +7,7 @@ it recorded later. It does not explain the measurements themselves; the
 ## Start the recorder
 
 ```bash
-sudo fast daemon --pid 1234 --trigger-retrans off
+sudo fast daemon --pid 1234
 ```
 
 The recorder runs until it is interrupted or the target exits. Run
@@ -17,6 +17,12 @@ explicitly, and set `--output` when the default path is not the right place.
 `fast daemon --help` lists the thresholds, the interval and window lengths, and
 the retention options. The defaults are chosen for a long-running server: a one
 second interval, a 60 second window, and a 512 MiB cap on the output directory.
+
+Every trigger is on by default except `--trigger-cpu`. The retransmission
+trigger counts connections whose socket owner is proven; if the recorder cannot
+read the target's descriptors or socket tables it says so at startup and warns
+that the trigger cannot fire, and `--trigger-retrans off` silences that
+warning.
 
 ### Under systemd
 
@@ -30,7 +36,9 @@ sudo systemctl enable --now rand-fast@1234
 ```
 
 The unit runs as root with `StateDirectory=rand-fast`, so bundles land in
-`/var/lib/rand-fast/incidents`, and keeps the newest 200 bundles. It writes at
+`/var/lib/rand-fast/incidents`, and keeps the newest 200 bundles. It leaves
+every trigger at its default, so a burst of attributed retransmissions writes
+an incident as a slow scheduler or block device does. It writes at
 most one bundle a minute (`--min-incident-interval 60s`, the default), so a
 trigger that stays hot for ten minutes produces ten bundles rather than six
 hundred near-identical ones. Raise the interval on a host whose

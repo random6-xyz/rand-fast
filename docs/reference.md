@@ -37,7 +37,7 @@ prints the start and final status only.
 ```bash
 sudo fast diagnose --pid 1234 --duration 10s --format json
 sudo fast cpu --pid 1234 --duration 10s --frequency 99
-sudo fast daemon --pid 1234 --trigger-retrans off
+sudo fast daemon --pid 1234
 ```
 
 Diagnosis ranks causes using the measured evidence and thresholds in
@@ -67,13 +67,15 @@ trigger fires:
 | `--trigger-psi-some` | `10` | Memory PSI some, percent. |
 | `--trigger-psi-full` | `5` | Memory PSI full, percent. |
 | `--trigger-cpu` | `off` | CPU usage as a percentage of one CPU. |
-| `--trigger-retrans` | `8` | Unavailable; cannot fire without TCP attribution. |
+| `--trigger-retrans` | `8` | Retransmissions attributed during the interval. |
 | `--min-incident-interval` | `60s` | Minimum time between written incidents. |
 
-Use `off` to disable an individual trigger. The recorder warns when the
-unavailable retransmission trigger is configured; pass `--trigger-retrans off`
-to silence the warning. `--restore` defaults to `true` and controls whether
-history from a previous run is restored.
+Use `off` to disable an individual trigger. The retransmission trigger counts
+only connections whose socket owner is proven, so a target whose ownership
+cannot be established measures none; the recorder says so at startup and warns
+that this trigger cannot fire. Pass `--trigger-retrans off` to disable it.
+`--restore` defaults to `true` and controls whether history from a previous
+run is restored.
 
 `--min-incident-interval` bounds how often a trigger that stays above its
 threshold can produce a bundle. Without it a trigger firing every interval

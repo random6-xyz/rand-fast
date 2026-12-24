@@ -65,7 +65,7 @@ a zero.
 To record a rolling window and write incidents when a threshold is crossed:
 
 ```bash
-sudo ./fast daemon --pid 1234 --trigger-retrans off
+sudo ./fast daemon --pid 1234
 ```
 
 The daemon runs until interrupted or the target exits; `--duration` can bound
