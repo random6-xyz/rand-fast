@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use aya::{Ebpf, include_bytes_aligned};
 use fast_common::{
     COLLECT_CPU_SAMPLE, COLLECT_MEMORY, COLLECT_NET, COLLECT_OFFCPU, COLLECT_SCHEDULER_LATENCY,
-    ConnEvent, CpuSampleEvent, IoEvent, OffCpuEvent, SchedulerLatencyEvent, TcpEvent,
+    ConnEvent, CpuSampleEvent, IoEvent, OffCpuEvent, SchedulerLatencyEvent, TcpEvent, TcpKey,
 };
 
 use crate::{
@@ -223,6 +223,7 @@ pub fn run(args: DiagnoseArgs) -> Result<()> {
             .as_mut()
             .map(|reporter| Box::new(move |elapsed| reporter.update(elapsed)) as _);
         let collector = std::rc::Rc::clone(&tcp_collector);
+        let stats_for_tick = std::rc::Rc::clone(&net_stats);
         let clock = std::time::Instant::now();
         runtime::run_multi_collection(
             &mut bpf,
@@ -274,6 +275,16 @@ pub fn run(args: DiagnoseArgs) -> Result<()> {
                 on_start: None,
                 on_tick: Some(Box::new(move |_at, _summary| {
                     collector.borrow_mut().reconcile();
+                    let tracked = {
+                        let collector = collector.borrow();
+                        let tracked: BTreeSet<TcpKey> =
+                            stats_for_tick.borrow().tracked_keys().collect();
+                        stats_for_tick
+                            .borrow_mut()
+                            .retain_live_untracked(|key| collector.is_held_or_just_released(key));
+                        tracked
+                    };
+                    collector.borrow_mut().prune_verified(&tracked);
                     clock.elapsed()
                 })),
                 on_progress,
@@ -303,6 +314,8 @@ pub fn run(args: DiagnoseArgs) -> Result<()> {
     };
 
     tcp_collector.borrow_mut().reconcile();
+    let tracked: BTreeSet<TcpKey> = net_stats.borrow().tracked_keys().collect();
+    tcp_collector.borrow_mut().prune_verified(&tracked);
     let tcp_counters = tcp_collector.borrow_mut().counters();
     let mut net_stats = std::mem::take(&mut *net_stats.borrow_mut());
     let tcp_unverified = {

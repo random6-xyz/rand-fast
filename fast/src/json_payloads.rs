@@ -64,6 +64,9 @@ pub struct AttributionJson {
     /// Endpoints dropped because the target's socket table never corroborated
     /// them.
     pub unverified_endpoints: u64,
+    /// Connections that did not get an endpoint row because the endpoint
+    /// table was full. Their events are still counted in the run totals.
+    pub untracked_endpoints: u64,
     /// RTT samples suppressed by the per-connection sampling interval.
     pub rate_limited_samples: u64,
     /// Client handshakes the kernel started tracking.
@@ -166,7 +169,7 @@ pub fn network_json(report: &NetReport<'_>) -> NetJson {
             destination: format_address(endpoint.key.family, endpoint.key.daddr),
             source_port: endpoint.key.sport,
             destination_port: endpoint.key.dport,
-            samples: endpoint.rtts.len() as u64,
+            samples: endpoint.rtts.samples(),
             p50_us: u64::from(p50),
             p95_us: u64::from(p95),
             p99_us: u64::from(p99),
@@ -197,6 +200,7 @@ pub fn network_json(report: &NetReport<'_>) -> NetJson {
             unattributed_rtt: counters.unmatched_rtt,
             unattributed_retrans: counters.unmatched_retrans,
             unverified_endpoints: report.unverified,
+            untracked_endpoints: stats.untracked_endpoints(),
             rate_limited_samples: counters.rate_limited,
             handshakes_tracked: counters.pending_inserted,
             handshakes_established: counters.pending_established,
@@ -770,6 +774,47 @@ mod tests {
         assert_eq!(value["endpoints"].as_array().unwrap().len(), 0);
         assert_eq!(value["attribution"]["owned_endpoints"], 0);
         assert_eq!(value["connection_latency"]["available"], false);
+    }
+
+    #[test]
+    fn net_json_reports_untracked_endpoints_without_dropping_the_cap() {
+        let mut stats = NetStats::default();
+        for index in 0..=crate::network::MAX_TRACKED_ENDPOINTS {
+            let mut address = [0u8; 16];
+            address[..4].copy_from_slice(&[10, 0, 0, 1]);
+            let mut remote = [0u8; 16];
+            remote[..4].copy_from_slice(&[10, 0, 0, 2]);
+            crate::runtime::EventHandler::on_event(
+                &mut stats,
+                fast_common::TcpEvent {
+                    tid: 0,
+                    family: fast_common::AF_INET,
+                    retrans: 0,
+                    _pad: 0,
+                    sport: 1000 + index as u16,
+                    dport: 80,
+                    rtt_us: 100,
+                    snd_cwnd: 10,
+                    rcv_wnd: 4096,
+                    saddr: address,
+                    daddr: remote,
+                },
+            );
+        }
+        let counters = crate::tcp::TcpCounters::default();
+        let value = value_of(&network_json(&NetReport::for_test(
+            &stats,
+            &counters,
+            std::time::Duration::from_secs(1),
+        )));
+        assert_eq!(
+            value["attribution"]["untracked_endpoints"],
+            serde_json::json!(1)
+        );
+        assert_eq!(
+            value["endpoints"].as_array().unwrap().len(),
+            crate::network::MAX_TRACKED_ENDPOINTS
+        );
     }
 
     #[test]

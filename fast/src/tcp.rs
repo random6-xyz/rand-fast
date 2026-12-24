@@ -144,6 +144,9 @@ struct Ownership {
     verified: BTreeSet<TcpKey>,
     /// Connections the target held at the previous reconcile.
     previously_held: BTreeSet<TcpKey>,
+    /// Connections released at the latest reconcile, kept for one more tick
+    /// so in-flight events can still be attributed to them.
+    just_released: BTreeSet<TcpKey>,
     /// Listener ports the target owns, used to label a connection's role.
     /// Rebuilt from every inventory.
     listener_ports: BTreeSet<u16>,
@@ -160,6 +163,7 @@ impl Ownership {
             ambiguous_listeners: BTreeSet::new(),
             verified: BTreeSet::new(),
             previously_held: BTreeSet::new(),
+            just_released: BTreeSet::new(),
             listener_ports: BTreeSet::new(),
             excluded: 0,
         }
@@ -248,6 +252,11 @@ impl Ownership {
             // Bounded by the sockets the target holds right now, not by how
             // many it has opened since the recorder started.
             self.verified.retain(|key| held.contains(key));
+            self.just_released.clear();
+        } else {
+            // Remember what left for one tick: a perf event emitted just
+            // before the close may still be waiting in the buffer.
+            self.just_released = gone.iter().copied().collect();
         }
         for key in gone {
             self.seeded.remove(&key);
@@ -306,6 +315,31 @@ impl Ownership {
     /// it rather than treating the record as written.
     fn forget_seed(&mut self, key: &TcpKey) {
         self.seeded.remove(key);
+    }
+
+    /// Drops released connections that no longer need to be remembered.
+    ///
+    /// `KeepForReport` keeps a released connection so the report can publish
+    /// what was measured while the target held it. That history is bounded to
+    /// the keys the report still tracks (`keep`), the sockets held now, and the
+    /// ones released at this reconcile, so a long run does not remember every
+    /// connection it has ever seen. `DropWhenReleased` already keeps only the
+    /// sockets held now.
+    fn prune_verified(&mut self, keep: &BTreeSet<TcpKey>) {
+        if self.closed == ClosedConnections::DropWhenReleased {
+            return;
+        }
+        let previously_held = &self.previously_held;
+        let just_released = &self.just_released;
+        self.verified.retain(|key| {
+            previously_held.contains(key) || just_released.contains(key) || keep.contains(key)
+        });
+    }
+
+    /// Whether the target held this connection now or released it at the
+    /// latest reconcile.
+    fn is_held_or_just_released(&self, key: &TcpKey) -> bool {
+        self.previously_held.contains(key) || self.just_released.contains(key)
     }
 }
 
@@ -458,6 +492,17 @@ impl TcpCollector {
     /// Whether the target's own socket table corroborates this connection.
     pub fn is_verified(&self, key: &TcpKey) -> bool {
         self.state.verified.contains(key)
+    }
+
+    /// Whether the target holds this connection now or released it at the
+    /// latest reconcile.
+    pub fn is_held_or_just_released(&self, key: &TcpKey) -> bool {
+        self.state.is_held_or_just_released(key)
+    }
+
+    /// Drops released connections the report no longer tracks.
+    pub fn prune_verified(&mut self, keep: &BTreeSet<TcpKey>) {
+        self.state.prune_verified(keep);
     }
 }
 
@@ -752,5 +797,35 @@ mod tests {
         let listening = inventory(vec![listening(listener(5432), 81)], vec![listener(5432)]);
         step(&mut state, &listening);
         assert!(state.verified.is_empty());
+    }
+
+    #[test]
+    fn pruning_keeps_only_held_tracked_and_just_released_connections() {
+        let mut state = reporting();
+        let held = inventory(
+            vec![connection(40000, 443, 91), connection(40001, 443, 92)],
+            Vec::new(),
+        );
+        step(&mut state, &held);
+        let tracked = BTreeSet::from([key(40000, 443)]);
+
+        // Both were held at this reconcile, so both stay.
+        state.prune_verified(&tracked);
+        assert!(state.verified.contains(&key(40000, 443)));
+        assert!(state.verified.contains(&key(40001, 443)));
+
+        // 40001 is released; it survives the release tick for in-flight events.
+        let after = inventory(vec![connection(40000, 443, 91)], Vec::new());
+        step(&mut state, &after);
+        state.prune_verified(&tracked);
+        assert!(state.verified.contains(&key(40001, 443)));
+
+        // One tick later the released, untracked connection is forgotten while
+        // the tracked one is kept for the report.
+        let empty = inventory(Vec::new(), Vec::new());
+        step(&mut state, &empty);
+        state.prune_verified(&tracked);
+        assert!(state.verified.contains(&key(40000, 443)));
+        assert!(!state.verified.contains(&key(40001, 443)));
     }
 }

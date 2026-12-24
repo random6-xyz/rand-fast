@@ -10,7 +10,7 @@
 use std::{
     cell::RefCell,
     cmp::Reverse,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -22,6 +22,7 @@ use fast_common::{COLLECT_NET, ConnEvent, TCP_CONNECT_ESTABLISHED, TcpEvent, Tcp
 use crate::{
     cli::NetArgs,
     json::{self, Envelope, Format},
+    latency::LatencySamples,
     process, runtime,
     tcp::{ClosedConnections, TcpCollector},
 };
@@ -76,13 +77,23 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 /// than one that buries its first line.
 const MAX_REPORTED_ENDPOINTS: usize = 10;
 
+/// How many connections keep a per-connection row in a single-shot report.
+///
+/// The kernel's owner map holds at most 8192 owners at once
+/// (`fast_common::MAX_TCP_OWNERS`), so a busy target can hold more connections
+/// than a small table covers; 4096 rows covers a busy server's concurrent
+/// connections while bounding the table and its sample storage to a few tens
+/// of megabytes in the worst case. Connections beyond the cap still contribute
+/// to every run total and are counted in `untracked_endpoints`.
+pub const MAX_TRACKED_ENDPOINTS: usize = 4096;
+
 /// One remote endpoint observed during a run.
 #[derive(Debug, Default, Clone)]
 pub struct Endpoint {
     /// Connection identity, also the aggregation key.
     pub key: TcpKey,
     /// Smoothed RTT samples in microseconds, one per attributed event.
-    pub rtts: Vec<u32>,
+    pub rtts: LatencySamples,
     /// Number of retransmissions attributed to this connection.
     pub retrans: u64,
     /// Highest congestion window in segments seen on this connection.
@@ -94,35 +105,47 @@ pub struct Endpoint {
     /// Client handshakes that closed before establishing.
     pub connect_failures: u64,
     /// Handshake durations in microseconds.
-    pub connect_us: Vec<u32>,
+    pub connect_us: LatencySamples,
 }
 
 impl Endpoint {
     fn new(key: TcpKey, event: &TcpEvent) -> Self {
         Self {
             key,
-            rtts: Vec::new(),
+            rtts: LatencySamples::default(),
             retrans: 0,
             max_cwnd: event.snd_cwnd,
             max_rcv_wnd: event.rcv_wnd,
             connects: 0,
             connect_failures: 0,
-            connect_us: Vec::new(),
+            connect_us: LatencySamples::default(),
+        }
+    }
+
+    fn record_tcp(&mut self, event: &TcpEvent, is_retrans: bool) {
+        if is_retrans {
+            self.retrans = self.retrans.saturating_add(1);
+        } else {
+            if event.rtt_us != 0 {
+                // A connection that has not completed a round trip yet
+                // reports a smoothed RTT of zero, which carries no
+                // percentile information.
+                self.rtts.record(event.rtt_us);
+            }
+            self.max_cwnd = self.max_cwnd.max(event.snd_cwnd);
+            self.max_rcv_wnd = self.max_rcv_wnd.max(event.rcv_wnd);
         }
     }
 
     /// p50, p95 and p99 of this endpoint's RTT samples, in microseconds.
     pub fn rtt_percentiles(&self) -> (u32, u32, u32) {
-        crate::stats::percentiles_us(&self.rtts)
+        self.rtts.percentiles_us()
     }
 
     /// p50, p95 and p99 of this endpoint's handshake durations, in
     /// microseconds. All zero when no handshake was measured.
     pub fn connect_percentiles(&self) -> (u32, u32, u32) {
-        if self.connect_us.is_empty() {
-            return (0, 0, 0);
-        }
-        crate::stats::percentiles_us(&self.connect_us)
+        self.connect_us.percentiles_us()
     }
 
     /// Key used to rank endpoints by how slow they are.
@@ -160,10 +183,20 @@ pub struct NetStats {
     lost: u64,
     connects: u64,
     connect_failures: u64,
-    connect_us: Vec<u32>,
+    connect_us: LatencySamples,
     /// Connections that produced a creation event, which corroborates
-    /// ownership independently of procfs.
-    created: std::collections::BTreeSet<TcpKey>,
+    /// ownership independently of procfs. Bounded to tracked endpoints.
+    created: BTreeSet<TcpKey>,
+    /// Connections that did not get a row because the endpoint table was full.
+    untracked_endpoints: u64,
+    /// Recent untracked keys, used to count each such connection once. Pruned
+    /// at reconcile to keys the target still holds or just released, and
+    /// bounded by `MAX_TRACKED_ENDPOINTS`.
+    untracked_seen: BTreeSet<TcpKey>,
+    /// Untracked keys that left the live set at the latest reconcile, kept
+    /// for one more tick so a late event cannot count the same connection
+    /// twice. A subset of the previous `untracked_seen`, so equally bounded.
+    untracked_grace: BTreeSet<TcpKey>,
 }
 
 impl NetStats {
@@ -177,47 +210,65 @@ impl NetStats {
         );
         let is_retrans = event.retrans != 0;
         if is_retrans {
-            self.retrans += 1;
+            self.retrans = self.retrans.saturating_add(1);
         } else {
-            self.samples += 1;
+            self.samples = self.samples.saturating_add(1);
         }
 
-        let entry = self
-            .endpoints
-            .entry(key)
-            .or_insert_with(|| Endpoint::new(key, &event));
-        if is_retrans {
-            entry.retrans += 1;
+        if let Some(entry) = self.endpoints.get_mut(&key) {
+            entry.record_tcp(&event, is_retrans);
+        } else if self.endpoints.len() < MAX_TRACKED_ENDPOINTS {
+            let mut entry = Endpoint::new(key, &event);
+            entry.record_tcp(&event, is_retrans);
+            self.endpoints.insert(key, entry);
         } else {
-            if event.rtt_us != 0 {
-                // A connection that has not completed a round trip yet
-                // reports a smoothed RTT of zero, which carries no
-                // percentile information.
-                entry.rtts.push(event.rtt_us);
-            }
-            entry.max_cwnd = entry.max_cwnd.max(event.snd_cwnd);
-            entry.max_rcv_wnd = entry.max_rcv_wnd.max(event.rcv_wnd);
+            self.note_untracked(key);
         }
     }
 
     fn record_conn(&mut self, event: ConnEvent) {
         let key = event.key();
+        let tracked =
+            self.endpoints.contains_key(&key) || self.endpoints.len() < MAX_TRACKED_ENDPOINTS;
+        if !tracked {
+            self.note_untracked(key);
+        }
+        if event.result == TCP_CONNECT_ESTABLISHED {
+            self.connects = self.connects.saturating_add(1);
+            if event.latency_us != 0 {
+                self.connect_us.record(event.latency_us);
+            }
+        } else {
+            self.connect_failures = self.connect_failures.saturating_add(1);
+        }
+        if !tracked {
+            return;
+        }
         self.created.insert(key);
         let entry = self.endpoints.entry(key).or_insert_with(|| Endpoint {
             key,
             ..Endpoint::default()
         });
         if event.result == TCP_CONNECT_ESTABLISHED {
-            self.connects += 1;
-            entry.connects += 1;
+            entry.connects = entry.connects.saturating_add(1);
             if event.latency_us != 0 {
-                self.connect_us.push(event.latency_us);
-                entry.connect_us.push(event.latency_us);
+                entry.connect_us.record(event.latency_us);
             }
         } else {
-            self.connect_failures += 1;
-            entry.connect_failures += 1;
+            entry.connect_failures = entry.connect_failures.saturating_add(1);
         }
+    }
+
+    /// Counts a connection that was not given a row, once while its key is
+    /// still remembered. The run totals are updated by the caller regardless.
+    fn note_untracked(&mut self, key: TcpKey) {
+        if self.untracked_seen.contains(&key) || self.untracked_grace.contains(&key) {
+            return;
+        }
+        if self.untracked_seen.len() < MAX_TRACKED_ENDPOINTS {
+            self.untracked_seen.insert(key);
+        }
+        self.untracked_endpoints = self.untracked_endpoints.saturating_add(1);
     }
 
     fn record_lost(&mut self, count: u64) {
@@ -273,10 +324,32 @@ impl NetStats {
 
     /// Handshake percentiles across every measured connection.
     pub fn connect_percentiles(&self) -> (u32, u32, u32) {
-        if self.connect_us.is_empty() {
-            return (0, 0, 0);
-        }
-        crate::stats::percentiles_us(&self.connect_us)
+        self.connect_us.percentiles_us()
+    }
+
+    /// Connections that did not get a row because the endpoint table was
+    /// full. Their events are still included in every run total.
+    pub fn untracked_endpoints(&self) -> u64 {
+        self.untracked_endpoints
+    }
+
+    /// Keys of the endpoints that hold a row.
+    pub fn tracked_keys(&self) -> impl Iterator<Item = TcpKey> + '_ {
+        self.endpoints.keys().copied()
+    }
+
+    /// Forgets untracked connections that are no longer live, so the dedupe
+    /// set stays bounded over a long run. A key that leaves is remembered for
+    /// one more tick, so a buffered late event cannot count it twice.
+    pub fn retain_live_untracked(&mut self, is_live: impl Fn(&TcpKey) -> bool) {
+        let dropped: BTreeSet<TcpKey> = self
+            .untracked_seen
+            .iter()
+            .filter(|key| !is_live(key))
+            .copied()
+            .collect();
+        self.untracked_seen.retain(|key| is_live(key));
+        self.untracked_grace = dropped;
     }
 
     /// Whether a connection produced its own creation event.
@@ -376,6 +449,7 @@ pub fn run(args: NetArgs) -> Result<()> {
     let mut known_tids = std::collections::BTreeSet::new();
     let stats = Rc::new(RefCell::new(NetStats::default()));
     let reconcile = Rc::clone(&collector);
+    let stats_for_tick = Rc::clone(&stats);
     // The tick callback reports the collection's elapsed time, so the window
     // the report prints is the one the measurements covered.
     let tick_started = Instant::now();
@@ -408,6 +482,16 @@ pub fn run(args: NetArgs) -> Result<()> {
             on_start: None,
             on_tick: Some(Box::new(move |_at, _summary| {
                 reconcile.borrow_mut().reconcile();
+                let tracked = {
+                    let collector = reconcile.borrow();
+                    let tracked: BTreeSet<TcpKey> =
+                        stats_for_tick.borrow().tracked_keys().collect();
+                    stats_for_tick
+                        .borrow_mut()
+                        .retain_live_untracked(|key| collector.is_held_or_just_released(key));
+                    tracked
+                };
+                reconcile.borrow_mut().prune_verified(&tracked);
                 tick_started.elapsed()
             })),
             on_progress: None,
@@ -416,6 +500,8 @@ pub fn run(args: NetArgs) -> Result<()> {
     // The tick callback reconciled during the final drain; reading once more
     // makes the verification use the newest descriptor table.
     collector.borrow_mut().reconcile();
+    let tracked: BTreeSet<TcpKey> = stats.borrow().tracked_keys().collect();
+    collector.borrow_mut().prune_verified(&tracked);
     let mut stats = std::mem::take(&mut *stats.borrow_mut());
     // The tick callback is dropped when the collection returns, so this is
     // the only remaining reference.
@@ -572,6 +658,12 @@ fn print_text(pid: u32, process_name: &str, elapsed: Duration, report: &NetRepor
     println!("PID: {process_name} ({pid})");
     println!("Duration: {}", humantime::format_duration(elapsed));
     println!("{}", report.attribution_line());
+    let untracked = report.stats.untracked_endpoints();
+    if untracked > 0 {
+        println!(
+            "Untracked connections: {untracked} (no row; endpoint table capped at {MAX_TRACKED_ENDPOINTS}, their events still count in the totals)"
+        );
+    }
     if report.available {
         println!("Samples: {}", report.stats.samples());
         println!("Retransmissions: {}", report.stats.retrans());
@@ -616,7 +708,7 @@ fn print_text(pid: u32, process_name: &str, elapsed: Duration, report: &NetRepor
         let (p50, p95, p99) = endpoint.rtt_percentiles();
         println!(
             "  {p95:>8} {p50:>8} {p99:>8} {:>8} {:>8}  {}",
-            endpoint.rtts.len(),
+            endpoint.rtts.samples(),
             endpoint.retrans,
             format_endpoint(endpoint),
         );
@@ -860,5 +952,149 @@ mod tests {
         let endpoint = &stats.slowest_endpoints()[0];
         assert_eq!(endpoint.retrans_per_second(Duration::from_secs(2)), 1.0);
         assert_eq!(endpoint.retrans_per_second(Duration::ZERO), 0.0);
+    }
+
+    fn probe_from(sport: u16, daddr: u8, rtt_us: u32) -> TcpEvent {
+        TcpEvent {
+            sport,
+            ..probe(daddr, rtt_us)
+        }
+    }
+
+    fn retrans_from(sport: u16, daddr: u8) -> TcpEvent {
+        TcpEvent {
+            sport,
+            ..retrans(daddr)
+        }
+    }
+
+    fn connect_event(sport: u16, latency_us: u32) -> ConnEvent {
+        ConnEvent {
+            family: AF_INET,
+            sport,
+            dport: 80,
+            result: TCP_CONNECT_ESTABLISHED,
+            _pad: 0,
+            latency_us,
+            saddr: v4(1),
+            daddr: v4(2),
+        }
+    }
+
+    #[test]
+    fn connections_beyond_the_cap_are_untracked_but_keep_the_totals_exact() {
+        let mut stats = NetStats::default();
+        let overflow = 7usize;
+        let total = MAX_TRACKED_ENDPOINTS + overflow;
+        for index in 0..total {
+            stats.record(probe_from(1000 + index as u16, 2, 100));
+        }
+        assert_eq!(stats.endpoints_len(), MAX_TRACKED_ENDPOINTS);
+        assert_eq!(stats.untracked_endpoints(), overflow as u64);
+        assert_eq!(stats.samples(), total as u64);
+
+        // The last connection has no row, but its events still update every
+        // run total and the aggregate handshake percentile input. Repeated
+        // events on it count as one untracked connection.
+        let sport = 1000 + (total - 1) as u16;
+        stats.record(retrans_from(sport, 2));
+        stats.record(probe_from(sport, 2, 250));
+        stats.record_conn(connect_event(sport, 2_500));
+        assert_eq!(stats.endpoints_len(), MAX_TRACKED_ENDPOINTS);
+        assert_eq!(stats.untracked_endpoints(), overflow as u64);
+        assert_eq!(stats.retrans(), 1);
+        assert_eq!(stats.samples(), total as u64 + 1);
+        assert_eq!(stats.connects(), 1);
+        assert_eq!(stats.connect_percentiles(), (2_500, 2_500, 2_500));
+        assert!(!stats.tracked_keys().any(|key| key.sport == sport));
+
+        // A tracked connection still updates its own row.
+        stats.record(retrans_from(1000, 2));
+        assert_eq!(stats.retrans(), 2);
+        let tracked = &stats.slowest_endpoints()[0];
+        assert!(stats.tracked_keys().any(|key| key == tracked.key));
+    }
+
+    #[test]
+    fn untracked_connections_are_counted_once_and_pruned_when_they_leave() {
+        let mut stats = NetStats::default();
+        let total = MAX_TRACKED_ENDPOINTS + 1;
+        for index in 0..total {
+            stats.record(probe_from(1000 + index as u16, 2, 100));
+        }
+        let sport = 1000 + (total - 1) as u16;
+        assert_eq!(stats.untracked_endpoints(), 1);
+        stats.record(probe_from(sport, 2, 100));
+        assert_eq!(stats.untracked_endpoints(), 1);
+
+        // While the target holds the connection its key stays remembered, so
+        // more events still count it once.
+        stats.retain_live_untracked(|key| key.sport == sport);
+        stats.record(probe_from(sport, 2, 100));
+        assert_eq!(stats.untracked_endpoints(), 1);
+
+        // Once it is released its key is kept for one grace tick, so a late
+        // buffered event still belongs to the old connection.
+        stats.retain_live_untracked(|_| false);
+        stats.record(probe_from(sport, 2, 100));
+        assert_eq!(stats.untracked_endpoints(), 1);
+
+        // After that, a later connection reusing the tuple is a new untracked
+        // connection rather than another event on the old one.
+        stats.retain_live_untracked(|_| false);
+        stats.record(probe_from(sport, 2, 100));
+        assert_eq!(stats.untracked_endpoints(), 2);
+    }
+
+    #[test]
+    fn a_connection_past_the_sample_bound_keeps_its_count_and_bucket_error() {
+        let mut stats = NetStats::default();
+        let total = crate::latency::EXACT_SAMPLE_LIMIT + 4_000;
+        let mut values = Vec::with_capacity(total);
+        for index in 0..total {
+            let value = 500 + index as u32;
+            values.push(value);
+            stats.record(probe(2, value));
+        }
+        assert_eq!(stats.samples(), total as u64);
+        let endpoint = &stats.slowest_endpoints()[0];
+        assert_eq!(endpoint.rtts.samples(), total as u64);
+        assert_eq!(endpoint.rtts.len(), total);
+        let exact = crate::stats::percentiles_us(&values);
+        let (p50, p95, p99) = endpoint.rtt_percentiles();
+        for (estimate, actual) in [(p50, exact.0), (p95, exact.1), (p99, exact.2)] {
+            assert!(estimate > 0);
+            assert!(estimate <= actual);
+            assert!(
+                (u128::from(estimate) + 1) * 8 >= u128::from(actual) * 7,
+                "estimate {estimate} is more than 12.5% below {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_run_still_reports_exact_percentiles() {
+        let mut stats = NetStats::default();
+        let rtts = [100u32, 300, 200];
+        for rtt in rtts {
+            stats.record(probe(2, rtt));
+        }
+        let endpoint = &stats.slowest_endpoints()[0];
+        assert_eq!(endpoint.rtts.samples(), 3);
+        assert_eq!(
+            endpoint.rtt_percentiles(),
+            crate::stats::percentiles_us(&rtts)
+        );
+        assert_eq!(endpoint.rtt_percentiles(), (200, 300, 300));
+
+        let handshakes = [1_500u32, 2_500, 2_000];
+        for latency in handshakes {
+            stats.record_conn(connect_event(1234, latency));
+        }
+        assert_eq!(
+            stats.connect_percentiles(),
+            crate::stats::percentiles_us(&handshakes)
+        );
+        assert_eq!(stats.connect_percentiles(), (2_000, 2_500, 2_500));
     }
 }

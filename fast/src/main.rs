@@ -11,6 +11,7 @@ mod io;
 mod io_request_layout;
 mod json;
 mod json_payloads;
+mod latency;
 mod memory;
 mod network;
 mod offcpu;
