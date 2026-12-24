@@ -14,7 +14,7 @@ ConditionPathExists=/proc/%i
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/fast daemon --pid %i --max-incidents 200 --trigger-retrans off
+ExecStart=/usr/local/bin/fast daemon --pid %i --max-incidents 200
 Restart=on-failure
 RestartSec=5s
 StateDirectory=rand-fast

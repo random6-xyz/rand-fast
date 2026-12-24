@@ -531,11 +531,13 @@ pub struct DaemonArgs {
     #[arg(long, default_value = "25ms", value_name = "DURATION|off")]
     pub trigger_io_p99: LatencyThreshold,
 
-    /// Trigger threshold for retransmissions in one interval.
+    /// Trigger threshold for attributed retransmissions in one interval.
     ///
-    /// Unavailable in this build: TCP events are not attributed because socket
-    /// ownership cannot be established. The recorder warns at startup when
-    /// this trigger is configured; pass `off` to disable it.
+    /// The count covers retransmissions on connections whose socket owner is
+    /// proven. When ownership cannot be established for the target (for
+    /// example because `/proc/<pid>/fd` is not readable) nothing is measured
+    /// and the recorder warns at startup that this trigger cannot fire; pass
+    /// `off` to disable it.
     #[arg(long, default_value = "8", value_name = "COUNT|off")]
     pub trigger_retrans: CountThreshold,
 
