@@ -12,6 +12,7 @@ use crate::{
     cli::IoArgs,
     io_request_layout,
     json::{self, Envelope, Format},
+    latency::NsSamples,
     process, runtime,
 };
 
@@ -41,8 +42,8 @@ impl OpStats {
 /// Per-device statistics: latency samples, operation split, and sectors moved.
 #[derive(Debug, Default)]
 pub struct DeviceStats {
-    /// Latencies observed on this device.
-    pub latencies: Vec<u64>,
+    /// Latencies observed on this device, bounded per device.
+    latencies: NsSamples,
     /// Read completions on this device.
     pub read: OpStats,
     /// Write completions on this device.
@@ -53,7 +54,7 @@ pub struct DeviceStats {
 
 impl DeviceStats {
     fn record(&mut self, event: &IoEvent) {
-        self.latencies.push(event.latency_ns);
+        self.latencies.record(event.latency_ns);
         match event.op {
             0 => self.read.record(event.sectors),
             1 => self.write.record(event.sectors),
@@ -61,8 +62,12 @@ impl DeviceStats {
         }
     }
 
-    fn count(&self) -> usize {
-        self.latencies.len()
+    pub(crate) fn count(&self) -> usize {
+        usize::try_from(self.latencies.samples()).unwrap_or(usize::MAX)
+    }
+
+    pub(crate) fn summary(&self) -> Option<Summary> {
+        summary(&self.latencies)
     }
 
     fn sectors(&self) -> u64 {
@@ -107,7 +112,7 @@ pub const DEFAULT_SLOW_THRESHOLD_NS: u64 = 10_000_000;
 
 pub struct IoStats {
     threshold_ns: u64,
-    latencies: Vec<u64>,
+    latencies: NsSamples,
     by_device: BTreeMap<u32, DeviceStats>,
     /// Total number of I/Os above the threshold.
     slow: u64,
@@ -123,7 +128,7 @@ impl IoStats {
     pub fn new(threshold_ns: u64) -> Self {
         Self {
             threshold_ns,
-            latencies: Vec::new(),
+            latencies: NsSamples::default(),
             by_device: BTreeMap::new(),
             slow: 0,
             slow_top: std::collections::BinaryHeap::new(),
@@ -137,7 +142,7 @@ impl IoStats {
             self.unmatched = self.unmatched.saturating_add(1);
             return;
         }
-        self.latencies.push(event.latency_ns);
+        self.latencies.record(event.latency_ns);
         self.by_device.entry(event.dev).or_default().record(&event);
         if event.latency_ns > self.threshold_ns {
             self.slow += 1;
@@ -166,7 +171,7 @@ impl IoStats {
 
     /// Number of completions observed.
     pub fn sample_count(&self) -> usize {
-        self.latencies.len()
+        usize::try_from(self.latencies.samples()).unwrap_or(usize::MAX)
     }
 
     /// Records the kernel's dropped-event count.
@@ -259,23 +264,17 @@ pub struct Summary {
     pub max_ns: u64,
 }
 
-fn summary(values: &[u64]) -> Option<Summary> {
-    if values.is_empty() {
+fn summary(samples: &NsSamples) -> Option<Summary> {
+    if samples.is_empty() {
         return None;
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_unstable();
-    let percentile = |p: f64| {
-        let idx = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
-        let idx = idx.clamp(1, sorted.len()) - 1;
-        sorted[idx]
-    };
+    let (p50_ns, p95_ns, p99_ns) = samples.percentiles_ns();
     Some(Summary {
-        count: sorted.len(),
-        p50_ns: percentile(50.0),
-        p95_ns: percentile(95.0),
-        p99_ns: percentile(99.0),
-        max_ns: *sorted.last().unwrap(),
+        count: usize::try_from(samples.samples()).unwrap_or(usize::MAX),
+        p50_ns,
+        p95_ns,
+        p99_ns,
+        max_ns: samples.max_ns(),
     })
 }
 
@@ -413,7 +412,7 @@ pub fn run(args: IoArgs) -> Result<()> {
         if collection.interrupted {
             println!("Status: interrupted");
         }
-        println!("Samples: {}", stats.latencies.len());
+        println!("Samples: {}", stats.sample_count());
         println!("Lost events: {}", stats.lost);
         println!("Unmatched requests: {}", stats.unmatched());
         println!(
@@ -453,7 +452,7 @@ pub fn run(args: IoArgs) -> Result<()> {
                 );
                 let (read, write, other) = (device.read, device.write, device.other);
                 print_op_split(read, write, other);
-                if let Some(s) = summary(&device.latencies) {
+                if let Some(s) = device.summary() {
                     println!(
                         "  p50 {:>10} p95 {:>10} p99 {:>10} max {:>10}",
                         format_ns(s.p50_ns),
@@ -619,5 +618,124 @@ mod tests {
         assert_eq!(io_op_name(1), "write");
         assert_eq!(io_op_name(7), "other");
         assert_eq!(io_op_name(IO_OP_UNMATCHED), "unmatched");
+    }
+
+    fn nearest_rank_ns(sorted: &[u64], percentile: usize) -> u64 {
+        let rank = sorted.len().saturating_mul(percentile).saturating_add(99) / 100;
+        sorted[rank.saturating_sub(1)]
+    }
+
+    fn raw_io_event(latency_ns: u64, dev: u32, op: u32) -> IoEvent {
+        IoEvent {
+            latency_ns,
+            tid: 1,
+            dev,
+            sectors: 8,
+            op,
+        }
+    }
+
+    #[test]
+    fn short_run_percentiles_match_the_old_nearest_rank() {
+        let mut s = IoStats::new(1_000_000);
+        let values = [40_000u64, 10_000, 30_000, 20_000];
+        for latency_ns in values {
+            s.record(raw_io_event(latency_ns, 0x0801, 0));
+        }
+        let mut sorted = values.to_vec();
+        sorted.sort_unstable();
+        let summary = s.summary().unwrap();
+        assert_eq!(summary.count, values.len());
+        assert_eq!(summary.p50_ns, nearest_rank_ns(&sorted, 50));
+        assert_eq!(summary.p95_ns, nearest_rank_ns(&sorted, 95));
+        assert_eq!(summary.p99_ns, nearest_rank_ns(&sorted, 99));
+        assert_eq!(summary.max_ns, 40_000);
+        assert_eq!(
+            (
+                summary.p50_ns,
+                summary.p95_ns,
+                summary.p99_ns,
+                summary.max_ns
+            ),
+            (20_000, 40_000, 40_000, 40_000)
+        );
+
+        let device = &s.by_device[&0x0801];
+        let device_summary = device.summary().unwrap();
+        assert_eq!(device_summary.count, values.len());
+        assert_eq!(
+            (
+                device_summary.p50_ns,
+                device_summary.p95_ns,
+                device_summary.p99_ns,
+                device_summary.max_ns,
+            ),
+            (20_000, 40_000, 40_000, 40_000)
+        );
+    }
+
+    #[test]
+    fn past_the_sample_bound_keeps_counts_totals_and_bucket_error() {
+        let threshold = 1_000_000u64;
+        let mut s = IoStats::new(threshold);
+        let total = crate::latency::SINGLE_SHOT_EXACT_SAMPLE_LIMIT + 4_096;
+        let mut values = Vec::with_capacity(total);
+        let mut expected_slow = 0u64;
+        for i in 0..total {
+            let latency_ns = 1_000 + u64::try_from(i).unwrap() * 100;
+            if latency_ns > threshold {
+                expected_slow += 1;
+            }
+            values.push(latency_ns);
+            s.record(raw_io_event(latency_ns, 0x0801, 0));
+        }
+        s.record_lost(5);
+
+        assert_eq!(s.sample_count(), total);
+        assert_eq!(s.slow_count(), expected_slow);
+        assert_eq!(s.lost(), 5);
+        let summary = s.summary().unwrap();
+        assert_eq!(summary.count, total);
+        assert_eq!(summary.max_ns, *values.iter().max().unwrap());
+
+        let device = &s.by_device[&0x0801];
+        assert_eq!(device.count(), total);
+        assert_eq!(device.read.count, total as u64);
+        let device_summary = device.summary().unwrap();
+        assert_eq!(device_summary.count, total);
+        assert_eq!(device_summary.max_ns, summary.max_ns);
+
+        let mut sorted = values;
+        sorted.sort_unstable();
+        let actual = (
+            nearest_rank_ns(&sorted, 50),
+            nearest_rank_ns(&sorted, 95),
+            nearest_rank_ns(&sorted, 99),
+        );
+        for (p50, p95, p99) in [
+            (summary.p50_ns, summary.p95_ns, summary.p99_ns),
+            (
+                device_summary.p50_ns,
+                device_summary.p95_ns,
+                device_summary.p99_ns,
+            ),
+        ] {
+            for (estimate, actual) in [(p50, actual.0), (p95, actual.1), (p99, actual.2)] {
+                assert!(estimate > 0);
+                assert!(estimate <= actual);
+                assert!(
+                    (u128::from(estimate) + 1) * 8 >= u128::from(actual) * 7,
+                    "estimate {estimate} is more than 12.5% below {actual}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_io_reports_no_summary_or_samples() {
+        let s = IoStats::new(10_000_000);
+        assert_eq!(s.sample_count(), 0);
+        assert!(s.summary().is_none());
+        assert!(s.devices().is_empty());
     }
 }

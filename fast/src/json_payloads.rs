@@ -486,28 +486,20 @@ pub fn io_json(stats: &crate::io::IoStats, rchar_bytes: u64, wchar_bytes: u64) -
             .devices()
             .into_iter()
             .map(|(device, device_stats)| {
-                let mut latencies = device_stats.latencies.clone();
-                latencies.sort_unstable();
-                let pick = |percentile: usize| -> u64 {
-                    if latencies.is_empty() {
-                        return 0;
-                    }
-                    let rank = (latencies.len() * percentile).div_ceil(100);
-                    latencies[rank.saturating_sub(1)]
-                };
+                let summary = device_stats.summary();
                 IoDeviceJson {
                     device,
-                    samples: latencies.len() as u64,
+                    samples: device_stats.count() as u64,
                     reads: device_stats.read.count,
                     writes: device_stats.write.count,
                     other: device_stats.other.count,
                     read_sectors: device_stats.read.sectors,
                     write_sectors: device_stats.write.sectors,
                     other_sectors: device_stats.other.sectors,
-                    p50_us: pick(50) / 1_000,
-                    p95_us: pick(95) / 1_000,
-                    p99_us: pick(99) / 1_000,
-                    max_us: latencies.last().copied().unwrap_or(0) / 1_000,
+                    p50_us: summary.map_or(0, |s| s.p50_ns / 1_000),
+                    p95_us: summary.map_or(0, |s| s.p95_ns / 1_000),
+                    p99_us: summary.map_or(0, |s| s.p99_ns / 1_000),
+                    max_us: summary.map_or(0, |s| s.max_ns / 1_000),
                 }
             })
             .collect(),

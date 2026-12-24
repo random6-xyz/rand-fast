@@ -12,6 +12,7 @@ use fast_common::{
 use crate::{
     cli::OffCpuArgs,
     json::{self, Envelope, Format},
+    latency::NsSamples,
     process, runtime,
     symbolize::{Frame, StackMaps, StackSymbolizer},
 };
@@ -175,7 +176,7 @@ pub struct WaitStack {
 /// Aggregated off-CPU statistics for one run.
 #[derive(Debug, Default)]
 pub struct OffCpuStats {
-    waits: Vec<u64>,
+    waits: NsSamples,
     by_stack: BTreeMap<i64, WaitStack>,
     by_reason: BTreeMap<WaitReason, ReasonTotals>,
     lost: u64,
@@ -199,7 +200,7 @@ impl OffCpuStats {
 
     /// Records a wait whose reason has already been resolved.
     pub(crate) fn record_with(&mut self, event: OffCpuEvent, reason: WaitReason) {
-        self.waits.push(event.wait_ns);
+        self.waits.record(event.wait_ns);
 
         let entry = self.by_stack.entry(event.stack_id).or_default();
         entry.samples += 1;
@@ -247,7 +248,7 @@ impl OffCpuStats {
 
     /// Number of waits observed.
     pub fn sample_count(&self) -> usize {
-        self.waits.len()
+        usize::try_from(self.waits.samples()).unwrap_or(usize::MAX)
     }
 
     /// Records the kernel's dropped-event count.
@@ -273,23 +274,16 @@ impl OffCpuStats {
 
     /// Summed off-CPU time in nanoseconds.
     pub fn total_ns(&self) -> u64 {
-        self.waits
-            .iter()
-            .fold(0u64, |acc, wait| acc.saturating_add(*wait))
+        self.waits.total_ns()
     }
 
     /// p50, p95 and p99 of the waits, in nanoseconds.
+    ///
+    /// Exact nearest-rank while the wait set is within the exact-sample
+    /// bound; a bucket lower bound once it folds into the histogram. An
+    /// empty set reports zero.
     pub fn percentiles(&self) -> (u64, u64, u64) {
-        if self.waits.is_empty() {
-            return (0, 0, 0);
-        }
-        let mut sorted = self.waits.clone();
-        sorted.sort_unstable();
-        let rank = |percentile: usize| -> u64 {
-            let index = (sorted.len() * percentile).div_ceil(100);
-            sorted[index.saturating_sub(1)]
-        };
-        (rank(50), rank(95), rank(99))
+        self.waits.percentiles_ns()
     }
 
     /// Waits ranked by total time, longest first.
@@ -783,5 +777,76 @@ mod tests {
         let ranked = s.stacks_by_total_time();
         let ids: Vec<i64> = ranked.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, vec![4, 7, 9]);
+    }
+
+    fn nearest_rank_ns(sorted: &[u64], percentile: usize) -> u64 {
+        let rank = sorted.len().saturating_mul(percentile).saturating_add(99) / 100;
+        sorted[rank.saturating_sub(1)]
+    }
+
+    #[test]
+    fn short_run_percentiles_match_the_old_nearest_rank() {
+        let values = [7u64, 40, 10, 30, 20, 25];
+        let mut s = OffCpuStats::default();
+        for wait in values {
+            s.record(event(wait, 1, OFFCPU_REASON_WAIT));
+        }
+        let mut sorted = values.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(
+            s.percentiles(),
+            (
+                nearest_rank_ns(&sorted, 50),
+                nearest_rank_ns(&sorted, 95),
+                nearest_rank_ns(&sorted, 99),
+            )
+        );
+        assert_eq!(s.sample_count(), values.len());
+        assert_eq!(s.total_ns(), values.iter().sum::<u64>());
+        assert_eq!(OffCpuStats::default().percentiles(), (0, 0, 0));
+        assert_eq!(OffCpuStats::default().sample_count(), 0);
+        assert_eq!(OffCpuStats::default().total_ns(), 0);
+    }
+
+    #[test]
+    fn past_the_sample_bound_keeps_count_total_and_bucket_error() {
+        let mut s = OffCpuStats::default();
+        let total = crate::latency::SINGLE_SHOT_EXACT_SAMPLE_LIMIT + 4_096;
+        let mut values = Vec::with_capacity(total);
+        let mut expected_sum = 0u64;
+        for i in 0..total {
+            let wait = 1_000 + u64::try_from(i).unwrap();
+            values.push(wait);
+            expected_sum = expected_sum.saturating_add(wait);
+            s.record(event(wait, 1, OFFCPU_REASON_WAIT));
+        }
+
+        assert_eq!(s.sample_count(), total);
+        assert_eq!(s.total_ns(), expected_sum);
+        let ranked = s.stacks_by_total_time();
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].1.samples, total);
+        assert_eq!(ranked[0].1.total_ns, expected_sum);
+
+        let mut sorted = values;
+        sorted.sort_unstable();
+        let actual = (
+            nearest_rank_ns(&sorted, 50),
+            nearest_rank_ns(&sorted, 95),
+            nearest_rank_ns(&sorted, 99),
+        );
+        let reported = s.percentiles();
+        for (estimate, actual) in [
+            (reported.0, actual.0),
+            (reported.1, actual.1),
+            (reported.2, actual.2),
+        ] {
+            assert!(estimate > 0);
+            assert!(estimate <= actual);
+            assert!(
+                (u128::from(estimate) + 1) * 8 >= u128::from(actual) * 7,
+                "estimate {estimate} is more than 12.5% below {actual}"
+            );
+        }
     }
 }

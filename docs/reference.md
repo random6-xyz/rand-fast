@@ -93,8 +93,11 @@ Each interval's scheduler p95 and I/O p99 use its own samples, and slow-sample
 lists reset at the interval boundary. A bounded histogram reports a bucket
 lower bound: it can be up to 12.5% low at nanosecond scale, so a trigger near a
 threshold can fire one interval late. Single-shot `net` and `diagnose` reports
-use the same histogram once a connection or report exceeds 1024 samples, so
-their percentiles are bucket lower bounds in the same way after that point.
+use the same histogram once a connection or report exceeds 1024 samples, and
+the single-shot `sched`, `io` and `off-cpu` collectors (including those in
+`diagnose`) keep exact samples up to 65536 per set (the run aggregate, each
+CPU, each device, and off-CPU waits) before folding into it, so their
+percentiles are bucket lower bounds in the same way after that point.
 Bounded userspace queues prevent unbounded
 memory growth; both kernel and userspace drops are counted. So does the
 recorder's accounting: it keeps counts and percentile summaries per interval,
@@ -264,6 +267,13 @@ Unavailable measurements in v2 can be `null`; do not interpret `null` as zero:
   connection (and 1024 handshakes per report); beyond that they come from the
   same bounded logarithmic histogram the recorder uses and are bucket lower
   bounds, at most 12.5% low before rounding down to microseconds.
+- `sched`, `io` and `off-cpu` report exact counts (`samples`, slow counts,
+  `lost_events`, `total_us`) whether or not the samples fit. Their
+  percentiles (`p50_us`, `p95_us`, `p99_us`) are exact nearest-rank for up to
+  65536 samples per set - the run aggregate, each CPU, each device, and off-CPU
+  waits - and become bucket lower bounds from the same bounded logarithmic
+  histogram beyond that, at most 12.5% low before rounding down to
+  microseconds. `max_us` stays exact.
 - `diagnose` reports `data.measured.tcp_available` and `tcp_reason`, plus
   `net_rtt_p95_us`, `net_connect_p95_us`, `net_connects`,
   `net_connect_failures`, `retrans_per_second`. All TCP fields are `null` when
@@ -395,6 +405,18 @@ Measurement limits, all stated in the output:
   12.5% low, then rounded down to microseconds). The aggregate handshake
   percentiles use the same bound at 1024 handshakes, and per-connection
   `connect_samples` stays exact.
+- The single-shot `sched`, `io` and `off-cpu` collectors (`fast sched`,
+  `fast io`, `fast off-cpu`, and the same collectors inside `fast diagnose`)
+  keep exact samples for up to 65536 samples per set: the run aggregate, each
+  CPU, each device, and off-CPU waits. That covers an ordinary short run (the
+  default 10 s and the QEMU guest runs) with exact nearest-rank percentiles.
+  Past the bound, samples fold into the same bounded logarithmic histogram the
+  recorder uses, so counts (`samples`, slow counts, lost events, off-CPU
+  `total_us`) stay exact while `p50_us`, `p95_us` and `p99_us` become bucket
+  lower bounds, at most 12.5% low before rounding down to microseconds.
+  `max_us` stays exact, and the exact sample vector is released when the set
+  folds, so memory does not follow the run duration. The recorder documents the
+  same bucket-lower-bound caveat for its interval percentiles.
 - Retransmissions are counted from `tcp_retransmit_skb`; there is no
   transmitted-segment denominator, so no ratio is reported.
 - Connection setup latency covers client handshakes only. Accepted sockets
