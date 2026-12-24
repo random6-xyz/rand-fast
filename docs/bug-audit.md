@@ -126,9 +126,47 @@ now, so the set is bounded by the live connection count. Listener sockets are
 no longer added to `verified` at all: they have no endpoint row to publish,
 and their addresses are tracked in `listener_ports` and the listener map.
 
+### 5. `diagnose` divided lifetime fault counts by the collection window
+
+**Site:** `fast/src/diagnose.rs` (`Evidence`, `collect_evidence`,
+`fault_rates`, `print_report`), `fast/src/memory.rs` (`ProcFaults::delta`,
+`Rates::fault_rates_available`), `fast/src/scoring.rs` (`score_memory`,
+`memory_rates`).
+
+`fast diagnose` read `/proc/<pid>/stat` once, after collection, and divided
+the process's lifetime minor and major fault counters by the window. On a
+long-lived process every run reported the whole lifetime's faults as if they
+had happened during the run: ten major faults in a process's life became
+`major_faults_per_s: 1.0` for a 10 s window that had none, and
+`scoring::score_memory` ranked that as `Memory pressure`, while `fast memory`
+(which differences two readings) called the same process `Idle`. A failed
+baseline read had the same shape: substituting zero would claim a measured
+absence of faults, against the repository's "unavailable is not zero" rule.
+
+**Reproduction:**
+`diagnose::audit_tests::diagnose_does_not_turn_lifetime_fault_counts_into_window_rates`
+(baseline and end counters equal over a 10 s window: the rates are 0.0 and no
+`Memory pressure` cause is ranked) and
+`diagnose::audit_tests::memory_and_diagnose_agree_on_the_same_fixture` (the
+same two fault readings give the same rates and verdict in both commands).
+Both fail before the change (the diagnose rate is the lifetime total over the
+window), pass after.
+`diagnose::audit_tests::a_failed_fault_read_leaves_the_rates_unavailable`
+pins the unavailable case.
+
+**Fix:** `fast diagnose` reads `memory::read_proc_faults(pid)` before
+collection starts, beside `swap_start_kb`, reads it again at the end, and
+computes both rates from `ProcFaults::delta` over the window. Either read
+failing leaves `minor_faults_per_s` and `major_faults_per_s` as `None`: the
+JSON emits them as `null` (the v2 convention for an unavailable measurement),
+the text report names them unavailable, and `scoring::score_memory` passes
+`Rates::fault_rates_available = false` so the shared verdict neither reads
+them as zero nor reports churn from them. Field names and meanings are
+unchanged, so the change stays additive in v2.
+
 ## Not reproduced
 
-### 5. Daemon restore and rotation accounting
+### 6. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -149,7 +187,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 6. TCP ownership attribution
+### 7. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.

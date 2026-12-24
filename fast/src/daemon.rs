@@ -549,8 +549,10 @@ fn diagnose_from(entry: &RingEntry, pid: u32, slow: &SlowSamples) -> Value {
         offcpu_io_ratio: 0.0,
         offcpu_network_ratio: 0.0,
         offcpu_memory_ratio: 0.0,
-        minor_faults_per_s: 0.0,
-        major_faults_per_s: 0.0,
+        // The recorder does not collect page fault rates, so they are
+        // unavailable rather than a measured zero.
+        minor_faults_per_s: None,
+        major_faults_per_s: None,
         reclaims_per_s: 0.0,
         psi_some_pct: entry.psi_some_pct.unwrap_or(0.0),
         psi_full_pct: entry.psi_full_pct.unwrap_or(0.0),

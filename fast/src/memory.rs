@@ -85,7 +85,12 @@ pub struct ProcFaults {
 }
 
 impl ProcFaults {
-    fn delta(&self, earlier: &Self) -> Self {
+    /// Difference against an earlier reading, per counter.
+    ///
+    /// Counters only ever increase, so a decrease means the reading is
+    /// meaningless; saturating to zero keeps a bad sample from producing a
+    /// negative rate in the report.
+    pub fn delta(&self, earlier: &Self) -> Self {
         Self {
             minor: self.minor.saturating_sub(earlier.minor),
             major: self.major.saturating_sub(earlier.major),
@@ -223,6 +228,11 @@ pub struct Rates {
     pub minor_per_s: f64,
     /// Major faults per second, from process accounting.
     pub major_per_s: f64,
+    /// Whether the fault rates above were measured.
+    ///
+    /// When false the fault counters could not be read, so the two numbers
+    /// are placeholders and the verdict must not read them as zero.
+    pub fault_rates_available: bool,
     /// Direct reclaim attempts per second, from the kernel counters.
     pub reclaims_per_s: f64,
     /// Highest PSI seen in the window.
@@ -259,6 +269,7 @@ impl Rates {
             faults_per_s: kernel.faults as f64 / seconds,
             minor_per_s: faults.minor as f64 / seconds,
             major_per_s: faults.major as f64 / seconds,
+            fault_rates_available: true,
             reclaims_per_s: kernel.reclaims as f64 / seconds,
             psi_some_pct: last.psi.some_pct.max(first.psi.some_pct),
             psi_full_pct: last.psi.full_pct.max(first.psi.full_pct),
@@ -479,7 +490,7 @@ impl Verdict {
         let mut reasons = Vec::new();
         let mut pressure = false;
 
-        if rates.major_per_s >= MAJOR_FAULTS_PER_S {
+        if rates.fault_rates_available && rates.major_per_s >= MAJOR_FAULTS_PER_S {
             reasons.push(format!(
                 "{:.1} major faults/s, at or above the {MAJOR_FAULTS_PER_S:.1}/s threshold: pages are coming from storage",
                 rates.major_per_s
@@ -520,17 +531,26 @@ impl Verdict {
         if pressure {
             return (Self::Pressure, reasons);
         }
-        if rates.minor_per_s >= MINOR_FAULTS_PER_S_CHURN {
+        if rates.fault_rates_available && rates.minor_per_s >= MINOR_FAULTS_PER_S_CHURN {
             reasons.push(format!(
                 "{:.0} minor faults/s, at or above the {MINOR_FAULTS_PER_S_CHURN:.0}/s threshold: heavy allocation, but nothing under pressure",
                 rates.minor_per_s
             ));
             return (Self::PageChurn, reasons);
         }
-        reasons.push(format!(
-            "{:.0} minor faults/s, {:.1} major faults/s and {:.1} reclaims/s, all under their thresholds",
-            rates.minor_per_s, rates.major_per_s, rates.reclaims_per_s
-        ));
+        if rates.fault_rates_available {
+            reasons.push(format!(
+                "{:.0} minor faults/s, {:.1} major faults/s and {:.1} reclaims/s, all under their thresholds",
+                rates.minor_per_s, rates.major_per_s, rates.reclaims_per_s
+            ));
+        } else {
+            // The fault counters could not be read, so they are not evidence of
+            // a quiet process; say so rather than reporting zeroes.
+            reasons.push(format!(
+                "fault rates unavailable; {:.1} reclaims/s, under its threshold",
+                rates.reclaims_per_s
+            ));
+        }
         (Self::Idle, reasons)
     }
 }
@@ -660,6 +680,30 @@ mod tests {
     }
 
     #[test]
+    fn rates_between_reports_measured_fault_rates_as_available() {
+        let first = Sample {
+            at: Duration::ZERO,
+            faults: ProcFaults {
+                minor: 10,
+                major: 1,
+            },
+            ..Sample::default()
+        };
+        let last = Sample {
+            at: Duration::from_secs(1),
+            faults: ProcFaults {
+                minor: 60,
+                major: 4,
+            },
+            ..Sample::default()
+        };
+        let rates = Rates::between(&first, &last);
+        assert!(rates.fault_rates_available);
+        assert_eq!(rates.minor_per_s, 50.0);
+        assert_eq!(rates.major_per_s, 3.0);
+    }
+
+    #[test]
     fn reads_this_process_faults() {
         let pid = std::process::id();
         let faults = read_proc_faults(pid).expect("read own fault counters");
@@ -678,6 +722,7 @@ mod verdict_tests {
             faults_per_s: 12.0,
             minor_per_s: 12.0,
             major_per_s: 0.0,
+            fault_rates_available: true,
             reclaims_per_s: 0.0,
             psi_some_pct: 0.0,
             psi_full_pct: 0.0,
@@ -826,6 +871,25 @@ mod verdict_tests {
             4,
             "every crossed signal is named: {reasons:?}"
         );
+    }
+
+    #[test]
+    fn unavailable_fault_rates_are_not_read_as_zero() {
+        // An unreadable fault counter must not look like a measured absence of
+        // faults: even placeholder numbers must not raise a verdict.
+        let rates = Rates {
+            fault_rates_available: false,
+            minor_per_s: 1_000_000.0,
+            major_per_s: 50.0,
+            ..idle()
+        };
+        let (verdict, reasons) = Verdict::assess(&rates, false);
+        assert_eq!(verdict, Verdict::Idle);
+        assert!(
+            reasons[0].contains("unavailable"),
+            "the reason has to name the missing measurement: {reasons:?}"
+        );
+        assert!(!reasons[0].contains("under their thresholds"));
     }
 
     #[test]

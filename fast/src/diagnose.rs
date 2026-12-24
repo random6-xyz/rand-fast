@@ -91,10 +91,16 @@ pub struct Evidence {
     pub offcpu_network_ratio: f64,
     /// Share of off-CPU time spent waiting on a page, from 0.0 to 1.0.
     pub offcpu_memory_ratio: f64,
-    /// Minor faults per second, from process accounting.
-    pub minor_faults_per_s: f64,
-    /// Major faults per second, from process accounting.
-    pub major_faults_per_s: f64,
+    /// Minor faults per second over the collection window, from process
+    /// accounting.
+    ///
+    /// `None` when the baseline or end reading of `/proc/<pid>/stat` failed:
+    /// the counters are lifetime totals, so without both reads the window's
+    /// rate is unknown rather than zero.
+    pub minor_faults_per_s: Option<f64>,
+    /// Major faults per second over the collection window, from process
+    /// accounting. `None` when either reading failed.
+    pub major_faults_per_s: Option<f64>,
     /// Direct reclaim attempts per second, from the kernel counters.
     pub reclaims_per_s: f64,
     /// Memory PSI some, in percent.
@@ -138,6 +144,17 @@ impl Diagnosis {
             self.confidence,
             self.evidence.join("; ")
         )
+    }
+}
+
+impl Evidence {
+    /// Formats the fault rates for a report, naming an unavailable pair
+    /// instead of printing zeroes.
+    pub fn describe_fault_rates(&self) -> String {
+        match (self.minor_faults_per_s, self.major_faults_per_s) {
+            (Some(minor), Some(major)) => format!("{minor:.0} minor and {major:.1} major faults/s"),
+            _ => "fault rates unavailable".to_string(),
+        }
     }
 }
 
@@ -217,6 +234,10 @@ pub fn run(args: DiagnoseArgs) -> Result<()> {
     // before collection starts. Reading only the end value would make whatever
     // was already resident look like it appeared during the run.
     let swap_start_kb = memory::read_swap_used_kb();
+    // The fault counters in /proc/<pid>/stat are lifetime totals too, so the
+    // window's faults are the difference between this baseline and the end
+    // reading. A failed read leaves the rate unknown rather than zero.
+    let faults_start = memory::read_proc_faults(pid).ok();
 
     let collected = {
         let on_progress: Option<runtime::ProgressCallback<'_>> = progress
@@ -333,7 +354,7 @@ pub fn run(args: DiagnoseArgs) -> Result<()> {
     let kernel_memory = memory::CounterReader::new(&mut bpf)
         .and_then(|reader| reader.totals())
         .unwrap_or_default();
-    let faults = memory::read_proc_faults(pid).unwrap_or_default();
+    let faults_end = memory::read_proc_faults(pid).ok();
     let psi = memory::read_psi("/proc/pressure/memory");
     let swap_kb = memory::read_swap_used_kb();
 
@@ -377,7 +398,8 @@ pub fn run(args: DiagnoseArgs) -> Result<()> {
         &tcp_report,
         &offcpu_stats,
         kernel_memory,
-        faults,
+        faults_start,
+        faults_end,
         psi,
         swap_kb,
         swap_start_kb,
@@ -415,7 +437,8 @@ fn collect_evidence(
     net: &network::NetReport<'_>,
     offcpu: &offcpu::OffCpuStats,
     kernel_memory: memory::Totals,
-    faults: memory::ProcFaults,
+    faults_start: Option<memory::ProcFaults>,
+    faults_end: Option<memory::ProcFaults>,
     psi: memory::Psi,
     swap_kb: u64,
     swap_start_kb: u64,
@@ -424,6 +447,7 @@ fn collect_evidence(
     // Rates need a window; a run shorter than a millisecond would divide by
     // zero, and its counters are too small to mean anything anyway.
     let seconds = summary.elapsed.as_secs_f64().max(0.001);
+    let (minor_faults_per_s, major_faults_per_s) = fault_rates(faults_start, faults_end, seconds);
 
     let (offcpu_p50, offcpu_p95, _offcpu_p99) = offcpu.percentiles();
     let _ = offcpu_p50;
@@ -460,8 +484,8 @@ fn collect_evidence(
         offcpu_io_ratio: reason_share(offcpu, WaitReason::Io),
         offcpu_network_ratio: reason_share(offcpu, WaitReason::Network),
         offcpu_memory_ratio: reason_share(offcpu, WaitReason::Memory),
-        minor_faults_per_s: faults.minor as f64 / seconds,
-        major_faults_per_s: faults.major as f64 / seconds,
+        minor_faults_per_s,
+        major_faults_per_s,
         reclaims_per_s: kernel_memory.reclaims as f64 / seconds,
         psi_some_pct: psi.some_pct,
         psi_full_pct: psi.full_pct,
@@ -469,6 +493,29 @@ fn collect_evidence(
         swap_kb,
         swap_start_kb,
         lost,
+    }
+}
+
+/// Minor and major faults per second over the collection window.
+///
+/// `/proc/<pid>/stat` reports lifetime totals, so the window's faults are the
+/// difference between the baseline and the end reading. A failed read on
+/// either side leaves both rates unknown (`None`) rather than substituting
+/// zero, which would claim the process took no faults during the window.
+fn fault_rates(
+    start: Option<memory::ProcFaults>,
+    end: Option<memory::ProcFaults>,
+    seconds: f64,
+) -> (Option<f64>, Option<f64>) {
+    match (start, end) {
+        (Some(start), Some(end)) => {
+            let delta = end.delta(&start);
+            (
+                Some(delta.minor as f64 / seconds),
+                Some(delta.major as f64 / seconds),
+            )
+        }
+        _ => (None, None),
     }
 }
 
@@ -545,8 +592,9 @@ fn print_report(name: &str, pid: u32, summary: &runtime::CollectionSummary, evid
         evidence.offcpu_futex_ratio * 100.0
     );
     println!(
-        "  memory: {:.0} minor and {:.1} major faults/s, {:.1} direct reclaims/s",
-        evidence.minor_faults_per_s, evidence.major_faults_per_s, evidence.reclaims_per_s
+        "  memory: {}, {:.1} direct reclaims/s",
+        evidence.describe_fault_rates(),
+        evidence.reclaims_per_s
     );
     println!("  memory psi: {}", describe_psi(evidence));
     println!(
@@ -657,6 +705,21 @@ mod tests {
     }
 
     #[test]
+    fn an_unavailable_fault_rate_is_named_instead_of_printed_as_zero() {
+        let evidence = Evidence::default();
+        assert_eq!(evidence.describe_fault_rates(), "fault rates unavailable");
+        let evidence = Evidence {
+            minor_faults_per_s: Some(12.0),
+            major_faults_per_s: Some(1.5),
+            ..evidence
+        };
+        assert_eq!(
+            evidence.describe_fault_rates(),
+            "12 minor and 1.5 major faults/s"
+        );
+    }
+
+    #[test]
     fn evidence_defaults_to_unmeasured_rather_than_healthy() {
         // Zero samples must not read as a zero value, or an absent collector
         // would look like a quiet process.
@@ -665,5 +728,151 @@ mod tests {
         assert_eq!(evidence.cpu_samples, 0);
         assert_eq!(evidence.net_samples, 0);
         assert!(!evidence.psi_available);
+    }
+}
+
+/// Reproductions for the defects recorded in `docs/bug-audit.md`.
+#[cfg(test)]
+mod audit_tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Builds evidence for one window with only the fault counters set.
+    fn evidence_with_faults(
+        faults_start: Option<memory::ProcFaults>,
+        faults_end: Option<memory::ProcFaults>,
+        elapsed: Duration,
+    ) -> Evidence {
+        let summary = runtime::CollectionSummary {
+            elapsed,
+            interrupted: false,
+            process_exited: false,
+        };
+        let sched = stats::Statistics::default();
+        let cpu_stats = cpu::CpuStats::default();
+        let io_stats = io::IoStats::new(io::DEFAULT_SLOW_THRESHOLD_NS);
+        let net_stats = network::NetStats::default();
+        let tcp_counters = crate::tcp::TcpCounters::default();
+        let net = network::NetReport::for_test(&net_stats, &tcp_counters, elapsed);
+        let offcpu_stats = offcpu::OffCpuStats::default();
+        collect_evidence(
+            &summary,
+            &sched,
+            &cpu_stats,
+            &io_stats,
+            &net,
+            &offcpu_stats,
+            memory::Totals::default(),
+            faults_start,
+            faults_end,
+            memory::Psi::default(),
+            0,
+            0,
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn diagnose_does_not_turn_lifetime_fault_counts_into_window_rates() {
+        // A long-lived process: the lifetime counters are large and unchanged
+        // across the window. Dividing the end counter by the window reported
+        // the whole lifetime as if it happened during the run and ranked
+        // Memory pressure for a window with no faults.
+        let lifetime = memory::ProcFaults {
+            minor: 500_000,
+            major: 10,
+        };
+        let evidence =
+            evidence_with_faults(Some(lifetime), Some(lifetime), Duration::from_secs(10));
+        assert_eq!(
+            evidence.minor_faults_per_s,
+            Some(0.0),
+            "a lifetime minor fault count must not become a rate for the window"
+        );
+        assert_eq!(
+            evidence.major_faults_per_s,
+            Some(0.0),
+            "a lifetime major fault count must not become a rate for the window"
+        );
+        assert!(
+            !crate::scoring::score(&evidence)
+                .iter()
+                .any(|cause| cause.cause == "Memory pressure"),
+            "a quiet window must not be ranked as memory pressure: {:?}",
+            crate::scoring::score(&evidence)
+        );
+    }
+
+    #[test]
+    fn memory_and_diagnose_agree_on_the_same_fixture() {
+        let first = memory::Sample {
+            at: Duration::ZERO,
+            faults: memory::ProcFaults {
+                minor: 1_000,
+                major: 4,
+            },
+            ..memory::Sample::default()
+        };
+        let quiet_end = memory::Sample {
+            at: Duration::from_secs(10),
+            faults: memory::ProcFaults {
+                minor: 4_000,
+                major: 4,
+            },
+            ..memory::Sample::default()
+        };
+        let busy_end = memory::Sample {
+            at: Duration::from_secs(10),
+            faults: memory::ProcFaults {
+                minor: 4_000,
+                major: 34,
+            },
+            ..memory::Sample::default()
+        };
+
+        for last in [quiet_end, busy_end] {
+            let rates = memory::Rates::between(&first, &last);
+            let evidence = evidence_with_faults(
+                Some(first.faults),
+                Some(last.faults),
+                Duration::from_secs(10),
+            );
+            assert_eq!(evidence.minor_faults_per_s, Some(rates.minor_per_s));
+            assert_eq!(evidence.major_faults_per_s, Some(rates.major_per_s));
+
+            let (memory_verdict, _) = memory::Verdict::assess(&rates, false);
+            let ranked = crate::scoring::score(&evidence);
+            let memory_ranked = ranked.iter().any(|cause| cause.cause == "Memory pressure");
+            assert_eq!(
+                memory_verdict == memory::Verdict::Pressure,
+                memory_ranked,
+                "memory and diagnose disagree on the same fixture: {rates:?} {ranked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_fault_read_leaves_the_rates_unavailable() {
+        let lifetime = memory::ProcFaults {
+            minor: 500_000,
+            major: 10,
+        };
+        for (start, end) in [(None, Some(lifetime)), (Some(lifetime), None)] {
+            let evidence = evidence_with_faults(start, end, Duration::from_secs(10));
+            assert_eq!(evidence.minor_faults_per_s, None);
+            assert_eq!(evidence.major_faults_per_s, None);
+            assert_eq!(evidence.describe_fault_rates(), "fault rates unavailable");
+
+            let document =
+                serde_json::to_value(crate::json_payloads::diagnose_json(&evidence)).unwrap();
+            assert!(document["measured"]["minor_faults_per_s"].is_null());
+            assert!(document["measured"]["major_faults_per_s"].is_null());
+            assert!(
+                crate::scoring::score(&evidence).is_empty(),
+                "unavailable fault rates must not become a ranked cause: {:?}",
+                crate::scoring::score(&evidence)
+            );
+        }
     }
 }

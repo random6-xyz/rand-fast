@@ -928,6 +928,29 @@ mod tests {
     }
 
     #[test]
+    fn diagnose_json_uses_null_for_unavailable_fault_rates() {
+        let evidence = Evidence::default();
+        let value = value_of(&diagnose_json(&evidence));
+        assert!(value["measured"]["minor_faults_per_s"].is_null());
+        assert!(value["measured"]["major_faults_per_s"].is_null());
+
+        let evidence = Evidence {
+            minor_faults_per_s: Some(12.0),
+            major_faults_per_s: Some(1.5),
+            ..evidence
+        };
+        let value = value_of(&diagnose_json(&evidence));
+        assert_eq!(
+            value["measured"]["minor_faults_per_s"],
+            serde_json::json!(12.0)
+        );
+        assert_eq!(
+            value["measured"]["major_faults_per_s"],
+            serde_json::json!(1.5)
+        );
+    }
+
+    #[test]
     fn diagnose_json_lists_lost_streams() {
         let evidence = Evidence {
             lost: vec![("off-cpu", 12)],

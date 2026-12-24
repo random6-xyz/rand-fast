@@ -51,6 +51,11 @@ amount resident. A host that was already using swap before the run is not
 reported as leaning on it during the run, which is why `data.measured`
 carries `swap_start_kb` (the baseline taken when collection started) beside
 `swap_kb` (the value at the end) and why the text report prints both numbers.
+Fault rates are window rates as well: `diagnose` reads
+`/proc/<pid>/stat` before collection starts beside `swap_start_kb` and
+differences the counters with `ProcFaults::delta`. If either read fails,
+`minor_faults_per_s` and `major_faults_per_s` are `null` rather than the
+lifetime totals or zero.
 `memory` and `diagnose` share one verdict, so the two commands cannot
 disagree about the same process.
 
@@ -278,7 +283,10 @@ Unavailable measurements in v2 can be `null`; do not interpret `null` as zero:
   `net_rtt_p95_us`, `net_connect_p95_us`, `net_connects`,
   `net_connect_failures`, `retrans_per_second`. All TCP fields are `null` when
   attribution is unavailable, and the ranking then falls back to
-  independently measured off-CPU socket waits.
+  independently measured off-CPU socket waits. `minor_faults_per_s` and
+  `major_faults_per_s` are `null` when the process-accounting counters could
+  not be read before or after the window; they are never the process's
+  lifetime fault counts.
 - Daemon intervals report `tcp_available`, `tcp_reason`, `retrans` (null when
   attribution is unavailable), `net_rtt_p95_us`, `net_connect_p95_us`,
   `net_connects`, and `net_connect_failures`.
