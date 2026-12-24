@@ -977,7 +977,7 @@ struct Cumulative {
     net_connect_failures: u64,
     /// Network records dropped so far.
     net_lost: u64,
-    /// Queue records dropped in the latest interval.
+    /// Userspace queue records dropped so far.
     queue_lost: u64,
 }
 
@@ -1471,9 +1471,11 @@ fn tick_with_target_cpu(
     let memory = rss_bytes.max(previous.rss_bytes);
 
     let before = previous.totals;
-    // The queue counter is already an interval count: the runtime swaps it to
-    // zero before each snapshot. The per-stream perf counters are cumulative.
-    let queue_lost = current.queue_lost;
+    // The handlers accumulate both kinds of loss across snapshots: the runtime
+    // swaps its atomic queue counter to zero, but each handler adds that value
+    // into its own field and keeps it. Difference it against the previous tick
+    // like the per-stream perf counters.
+    let queue_lost = current.queue_lost.saturating_sub(before.queue_lost);
     let lost_by_stream = LostByStream {
         sched: current.sched_lost.saturating_sub(before.sched_lost),
         io: current.io_lost.saturating_sub(before.io_lost),
@@ -2122,10 +2124,6 @@ mod tests {
                 assert_eq!(state.slow_sched, vec![40_000; SLOW_SAMPLE_COUNT]);
                 assert_eq!(state.slow_io, vec![40_000; SLOW_SAMPLE_COUNT]);
             }
-            // The runtime swaps these counters to zero before each snapshot.
-            sched.0.queue_lost = 0;
-            io.latency.queue_lost = 0;
-            net.queue_lost = 0;
         }
         let entries: Vec<_> = state.ring.entries().collect();
         // The first tick establishes the CPU baseline and records no interval.
@@ -3466,5 +3464,110 @@ mod tests {
         .to_json();
         assert_eq!(value["recorder_cpu_pct"], serde_json::json!(0.4));
         assert_eq!(value["recorder_memory_bytes"], serde_json::json!(4096));
+    }
+}
+
+/// Regression tests for bugs recorded in docs/bug-audit.md.
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::runtime::EventHandler;
+
+    fn state() -> RecorderState {
+        RecorderState {
+            ring: Ring::new(Duration::from_secs(60), Duration::from_secs(1)),
+            previous: PreviousTick::default(),
+            peak_cpu_pct: 0.0,
+            peak_memory_bytes: 0,
+            ticks: 0,
+            incidents: Incidents::default(),
+            incident_write_failed: false,
+            slow_sched: Vec::new(),
+            slow_io: Vec::new(),
+            restored: Restored::default(),
+            time_offset: Duration::ZERO,
+            tcp_available: false,
+            tcp_reason: None,
+        }
+    }
+
+    fn args(dir: &std::path::Path) -> DaemonArgs {
+        DaemonArgs {
+            pid: 4242,
+            duration: Duration::from_secs(1),
+            interval: Duration::from_secs(1),
+            window: Duration::from_secs(60),
+            trigger_sched_p95: "off".parse().expect("threshold"),
+            trigger_io_p99: "off".parse().expect("threshold"),
+            trigger_retrans: "off".parse().expect("threshold"),
+            trigger_psi_some: "off".parse().expect("threshold"),
+            trigger_psi_full: "off".parse().expect("threshold"),
+            trigger_cpu: "off".parse().expect("threshold"),
+            output: dir.to_path_buf(),
+            max_disk_bytes: 512 * 1024 * 1024,
+            max_incidents: None,
+            min_incident_interval: Duration::from_secs(60),
+            restore: true,
+            format: crate::cli::FormatArg {
+                format: Format::Text,
+            },
+        }
+    }
+
+    #[test]
+    fn queue_loss_is_counted_once_not_in_every_later_interval() {
+        let dir = std::env::temp_dir().join("fast-queue-loss-once");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = args(&dir);
+        let mut state = state();
+        let mut sched = RecorderScheduler::default();
+        let mut io = RecorderIo::default();
+        let mut net = RecorderNetwork::default();
+        let started = Instant::now();
+        let schedule = [
+            (1u64, None),
+            (2, Some((2u64, 3u64, 5u64))),
+            (3, None),
+            (4, Some((1, 0, 0))),
+        ];
+        for (second, drops) in schedule {
+            if let Some((sched_drops, io_drops, net_drops)) = drops {
+                sched.on_queue_lost(sched_drops);
+                io.on_queue_lost(io_drops);
+                EventHandler::<TcpEvent>::on_queue_lost(&mut net, net_drops);
+            }
+            tick(
+                args.pid,
+                started,
+                Duration::from_secs(second),
+                vec![
+                    ("sched", scheduler_snapshot(&mut sched)),
+                    ("io", io_snapshot(&mut io)),
+                    ("net", network_snapshot(&mut net)),
+                ],
+                &mut state,
+                &args,
+            )
+            .unwrap();
+        }
+        let entries: Vec<_> = state.ring.entries().collect();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].queue_lost, 10);
+        assert_eq!(entries[0].lost, 10);
+        assert_eq!(
+            entries[1].queue_lost, 0,
+            "the next interval must not report the same loss again"
+        );
+        assert_eq!(
+            entries[1].lost, 0,
+            "the next interval must not report the same loss again"
+        );
+        assert_eq!(entries[1].lost_by_stream, Some(LostByStream::default()));
+        assert_eq!(entries[2].queue_lost, 1);
+        assert_eq!(entries[2].lost, 1);
+        assert_eq!(entries[0].to_json()["queue_lost_events"], 10);
+        assert_eq!(entries[1].to_json()["queue_lost_events"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

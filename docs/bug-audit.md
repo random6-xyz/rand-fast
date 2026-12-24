@@ -197,9 +197,45 @@ and still reads "not measured". Pinned by
 and
 `daemon::tests::unavailable_cpu_accounting_is_null_in_the_manifest_not_zero`.
 
+### 7. The recorder reported userspace queue loss in every later interval
+
+**Site:** `fast/src/daemon.rs` (`RecorderScheduler::on_queue_lost`,
+`RecorderIo::on_queue_lost`, `RecorderNetwork::on_queue_lost`,
+`tick_with_target_cpu`).
+
+The runtime swaps `StreamLosses.queue` to zero before each snapshot
+(`fast/src/runtime.rs`, `collect_stream_losses`), but each handler adds the
+swapped value into its own `queue_lost` field and never clears it. The snapshot
+functions returned that accumulated field, and `tick_with_target_cpu` treated
+it as an interval count (`let queue_lost = current.queue_lost;`) instead of
+differencing it against the previous tick like `sched_lost`, `io_lost` and
+`net_lost`. After the first drop every later interval republished the same
+loss: `queue_lost_events` and `lost_events` stayed inflated, the "flight
+recorder lost N events in this interval" warning repeated, and incident bundles
+and their diagnosis evidence carried the old counts.
+
+The existing recovery test masked this by zeroing the handler fields by hand
+with the comment "The runtime swaps these counters to zero before each
+snapshot", which was true of the runtime's atomic and not of the handler's own
+field.
+
+**Reproduction:**
+`daemon::audit_tests::queue_loss_is_counted_once_not_in_every_later_interval`
+drives the real handlers and snapshot functions across four ticks: the interval
+with drops reports them once, the next interval reports `(0, 0)` for
+`(lost, queue_lost)`, and a later drop reports only the new delta. Fails before
+the change, passes after.
+`daemon::tests::interval_latency_spike_recovery_empty_and_final_tick` now
+exercises the real path without the manual reset.
+
+**Fix:** `tick_with_target_cpu` differences `current.queue_lost` against
+`previous.totals.queue_lost`, matching the other cumulative loss counters, and
+`Cumulative::queue_lost` documents itself as cumulative. The manual reset and
+the misleading comment are gone from the recovery test.
+
 ## Not reproduced
 
-### 7. Daemon restore and rotation accounting
+### 8. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -220,7 +256,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 8. TCP ownership attribution
+### 9. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.
