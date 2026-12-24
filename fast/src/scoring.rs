@@ -371,15 +371,14 @@ fn score_memory(evidence: &Evidence) -> Option<Severity> {
     let rates = memory_rates(evidence);
     let (verdict, _) = MemoryVerdict::assess(&rates, evidence.psi_available);
     let severity = match verdict {
-        MemoryVerdict::Idle => {
-            if evidence.minor_faults_per_s > 0.0 {
-                // Allocation churn with nothing under pressure is a hint, not
-                // a cause, so it stays near the bottom of the scale.
-                ramp(evidence.minor_faults_per_s, 0.0, 1_000_000.0) * 0.2
-            } else {
-                0.0
-            }
-        }
+        MemoryVerdict::Idle => match evidence.minor_faults_per_s {
+            // Allocation churn with nothing under pressure is a hint, not a
+            // cause, so it stays near the bottom of the scale. An unavailable
+            // rate is neither churn nor a measured zero, so it contributes
+            // nothing.
+            Some(minor) if minor > 0.0 => ramp(minor, 0.0, 1_000_000.0) * 0.2,
+            _ => 0.0,
+        },
         MemoryVerdict::PageChurn => 0.3,
         MemoryVerdict::Pressure => 0.7,
         MemoryVerdict::Severe => 1.0,
@@ -388,8 +387,9 @@ fn score_memory(evidence: &Evidence) -> Option<Severity> {
         return None;
     }
     let mut why = format!(
-        "{:.0} minor and {:.1} major faults/s, {:.1} direct reclaims/s",
-        evidence.minor_faults_per_s, evidence.major_faults_per_s, evidence.reclaims_per_s
+        "{}, {:.1} direct reclaims/s",
+        evidence.describe_fault_rates(),
+        evidence.reclaims_per_s
     );
     if evidence.psi_available {
         why.push_str(&format!(
@@ -418,11 +418,16 @@ fn score_memory(evidence: &Evidence) -> Option<Severity> {
 
 /// Rebuilds the memory report's input from the diagnosis evidence.
 fn memory_rates(evidence: &Evidence) -> crate::memory::Rates {
+    let minor = evidence.minor_faults_per_s;
+    let major = evidence.major_faults_per_s;
     crate::memory::Rates {
         window: std::time::Duration::from_secs(1),
-        faults_per_s: evidence.minor_faults_per_s + evidence.major_faults_per_s,
-        minor_per_s: evidence.minor_faults_per_s,
-        major_per_s: evidence.major_faults_per_s,
+        faults_per_s: minor.unwrap_or(0.0) + major.unwrap_or(0.0),
+        minor_per_s: minor.unwrap_or(0.0),
+        major_per_s: major.unwrap_or(0.0),
+        // Both rates come from the same pair of reads; when either failed the
+        // shared verdict must not read the placeholders as measured zeroes.
+        fault_rates_available: minor.is_some() && major.is_some(),
         reclaims_per_s: evidence.reclaims_per_s,
         psi_some_pct: evidence.psi_some_pct,
         psi_full_pct: evidence.psi_full_pct,
@@ -618,7 +623,8 @@ mod tests {
             offcpu_samples: 5_000,
             offcpu_total_us: 900_000,
             offcpu_memory_ratio: 0.9,
-            major_faults_per_s: 10.0,
+            major_faults_per_s: Some(10.0),
+            minor_faults_per_s: Some(0.0),
             ..idle()
         };
         let ranked = score(&evidence);
@@ -715,8 +721,8 @@ mod tests {
         // The same numbers `fast memory` calls "pressure" must rank memory
         // first here, or the two commands disagree with each other.
         let evidence = Evidence {
-            major_faults_per_s: 40.0,
-            minor_faults_per_s: 500.0,
+            major_faults_per_s: Some(40.0),
+            minor_faults_per_s: Some(500.0),
             reclaims_per_s: 5.0,
             ..idle()
         };
@@ -769,7 +775,8 @@ mod tests {
     #[test]
     fn a_missing_psi_does_not_stop_other_memory_evidence() {
         let evidence = Evidence {
-            major_faults_per_s: 40.0,
+            major_faults_per_s: Some(40.0),
+            minor_faults_per_s: Some(0.0),
             psi_available: false,
             psi_some_pct: 90.0,
             psi_full_pct: 50.0,
@@ -783,11 +790,34 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_fault_rates_are_not_treated_as_zero() {
+        // Faults that could not be read are not evidence of a quiet process,
+        // but they must not produce a churn or pressure cause either.
+        assert!(score(&idle()).is_empty());
+
+        // Other memory evidence still ranks, and the evidence line says the
+        // fault rates were unavailable instead of printing zeroes.
+        let evidence = Evidence {
+            reclaims_per_s: 5.0,
+            ..idle()
+        };
+        let ranked = score(&evidence);
+        assert_eq!(ranked[0].cause, "Memory pressure");
+        assert!(
+            ranked[0].evidence[0].contains("fault rates unavailable"),
+            "{:?}",
+            ranked[0]
+        );
+        assert!(!ranked[0].evidence[0].contains("0 minor"));
+    }
+
+    #[test]
     fn a_quiet_process_is_not_ranked_as_page_churn() {
         // A little allocation is normal. Only real churn should register, and
         // never above a cause that is actually hurting.
         let evidence = Evidence {
-            minor_faults_per_s: 200.0,
+            minor_faults_per_s: Some(200.0),
+            major_faults_per_s: Some(0.0),
             ..idle()
         };
         assert!(score(&evidence).is_empty());
@@ -844,8 +874,8 @@ mod tests {
             offcpu_futex_ratio: 0.7,
             net_samples: 10_000,
             retransmissions: 500,
-            major_faults_per_s: 5.0,
-            minor_faults_per_s: 2_000.0,
+            major_faults_per_s: Some(5.0),
+            minor_faults_per_s: Some(2_000.0),
             psi_available: true,
             psi_some_pct: 3.0,
             ..idle()
@@ -940,11 +970,13 @@ mod tests {
     #[test]
     fn severe_memory_outranks_a_mere_pressure_verdict() {
         let pressure = Evidence {
-            major_faults_per_s: 2.0,
+            major_faults_per_s: Some(2.0),
+            minor_faults_per_s: Some(0.0),
             ..idle()
         };
         let severe = Evidence {
-            major_faults_per_s: 2.0,
+            major_faults_per_s: Some(2.0),
+            minor_faults_per_s: Some(0.0),
             psi_available: true,
             psi_some_pct: 50.0,
             psi_full_pct: 20.0,
