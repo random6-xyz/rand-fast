@@ -56,9 +56,50 @@ available only when both the `some` and `full` lines parsed. Everything that
 consumed `available` (`scoring::score_memory`, `daemon::tick`) already treated
 `false` as "cannot tell", so they needed no change.
 
+### 3. Listener ownership outlived the listener
+
+**Site:** `fast/src/tcp.rs` (`TcpCollector::seed`,
+`TcpCollector::retire_missing`, now `Ownership::reconcile_listeners` and
+`Ownership::reconcile_connections`).
+
+Every piece of listener state was accumulated and never reconciled. That made
+two wrong attributions possible, in opposite directions:
+
+- `ambiguous_listeners` only gained entries. `read_inventory` recomputes
+  `conflicting_listeners` from the namespace table on every reconcile, so a
+  conflict that resolved was invisible: the address stayed poisoned in
+  `TCP_LISTENERS` and `seeded_listeners` still held the key from before the
+  conflict, so the target's own listener record was never written back either.
+  `listener_owner()` in `fast-ebpf/src/main.rs` returns `None` for a poison
+  record, so every accepted connection on that address stayed unattributed for
+  the rest of the run, and `attribution.ambiguous_listeners` stayed inflated.
+- `listener_ports` only gained entries as well, and it is what both the seeded
+  owner's `role` and the report's `role` field are decided by. After a
+  listener on port 5432 closed, a later *outbound* connection to a remote port
+  5432 was seeded and reported as `role: server`.
+
+**Reproduction:** `tcp::tests::a_resolved_conflict_attributes_the_listener_again`,
+`a_listener_seeded_before_the_conflict_is_poisoned_then_restored`, and
+`a_closed_listener_stops_making_later_connections_look_accepted`. The rules
+could not be exercised before because they lived inside methods that read and
+wrote live eBPF maps; the bookkeeping moved into `Ownership`, which takes an
+`Inventory` and returns the map writes as a `MapPlan`, so the breakage is
+pinned by plain unit tests.
+
+**Fix:** `Ownership` holds every set that describes the target's current
+sockets. `ambiguous_listeners` and `listener_ports` are rebuilt from each
+inventory instead of being extended, a poisoned address drops its
+`seeded_listeners` entry so it is written again when the conflict clears, and
+records for listeners the target no longer holds are removed. A seed the
+kernel map refuses is forgotten rather than assumed written, so the next
+reconcile retries it. Behaviour is otherwise unchanged: the last inventory
+stays in force when procfs cannot be read, a kernel-created owner record is
+never overwritten by a seeded one, and an exclusion is counted only when the
+key is still in the namespace table.
+
 ## Not reproduced
 
-### 3. Daemon restore and rotation accounting
+### 4. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -79,10 +120,10 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 4. TCP ownership attribution
+### 5. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
-`read_inventory`, and `tcp::TcpCollector::{seed, retire_missing}`.
+`read_inventory`, and `tcp::Ownership::reconcile`.
 
 - Column offsets are pinned by `tcp_ownership::tests::decodes_ipv4_addresses_in_the_order_the_kernel_prints_them`
   and `decodes_ipv6_addresses_word_by_word` (which also asserts the
@@ -91,14 +132,15 @@ Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 - A socket with no descriptor (`TIME_WAIT`, `CLOSE`, inode 0) never enters the
   held set, and a listener address bound twice is reported as ambiguous instead
   of attributed to one process.
-- `retire_missing` only counts an exclusion when a record was actually removed
-  and the key is still in the namespace table, so a plain close is not
-  reported as "the target handed this socket away".
+- Retirement only counts an exclusion when a record was actually removed and
+  the key is still in the namespace table, so a plain close is not reported as
+  "the target handed this socket away"
+  (`tcp::tests::retiring_a_connection_counts_only_exclusions_still_in_the_namespace`).
 
-No failing test was produced. `seed`/`retire_missing` need live eBPF maps, so
-they are not unit-testable; the invariant they implement is stated in the
-comments and exercised end to end by `tools/qemu-smoke.sh`'s tcp-ownership
-scenario.
+No further failing test was produced. The ownership rules are now unit-tested
+against hand-built inventories and exercised end to end by
+`tools/qemu-smoke.sh`'s tcp-ownership scenario; what remains untested here is
+the eBPF side of the same rules.
 
 **Known risk, not changed:** `TcpCollector::verified` (`fast/src/tcp.rs`) gains
 one key per socket seen by any reconcile and is never pruned. That is
