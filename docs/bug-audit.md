@@ -164,9 +164,42 @@ the text report names them unavailable, and `scoring::score_memory` passes
 them as zero nor reports churn from them. Field names and meanings are
 unchanged, so the change stays additive in v2.
 
+### 6. `incidents show` printed "CPU usage: not measured" for every bundle
+
+**Site:** `fast/src/incident_contract.rs` (`Interval`), `fast/src/daemon.rs`
+(`write_incident_documents`), read by `fast/src/incidents.rs`
+(`interval_lines`).
+
+`interval_lines` renders the "CPU usage" row from
+`manifest.interval.cpu_percent`, but `incident_contract::Interval` had no
+such field, so the writer never emitted the key and the
+`unwrap_or_else(|| "not measured")` fallback always won. Every bundle read as
+"not measured", including a bundle a CPU trigger fired on, which contradicted
+itself: `cpu_percent measured 210.50%` under "Triggered by" and
+`CPU usage  not measured` under "Interval". `RingEntry::to_json` did emit
+`cpu_percent`, but that document only reaches `intervals.json`.
+
+**Reproduction:**
+`daemon::tests::audit_manifest_interval_carries_measured_cpu_percent` writes a
+bundle whose entry has `cpu_percent: Some(37.5)` and asserts
+`manifest["interval"]["cpu_percent"] == 37.5`. Fails before the change with
+`left: Null, right: Number(37.5)`, passes after.
+
+**Fix:** `Interval` carries `cpu_percent: Option<f64>` and
+`write_incident_documents` sets it from `entry.cpu_percent`. The manifest is
+v2 and the field is additive, which the schema rule allows; the reader already
+read that key, so it needed no change. An unavailable measurement is `null`,
+never zero, and a manifest written before the field existed has no key at all
+and still reads "not measured". Pinned by
+`incidents::tests::a_measured_cpu_percent_is_shown_and_exported`,
+`incidents::tests::unavailable_cpu_accounting_reads_not_measured_not_zero`,
+`incidents::tests::an_older_manifest_without_cpu_percent_still_reads_not_measured`,
+and
+`daemon::tests::unavailable_cpu_accounting_is_null_in_the_manifest_not_zero`.
+
 ## Not reproduced
 
-### 6. Daemon restore and rotation accounting
+### 7. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -187,7 +220,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 7. TCP ownership attribution
+### 8. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.

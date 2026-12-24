@@ -1614,6 +1614,28 @@ mod tests {
         dir
     }
 
+    /// Rewrites a bundle's manifest in place, leaving the rest as written.
+    fn edit_manifest(dir: &Path, edit: impl FnOnce(&mut Value)) {
+        let path = dir.join(MANIFEST);
+        let mut manifest: Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        edit(&mut manifest);
+        fs::write(path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+    }
+
+    /// The value the report prints on its `CPU usage` row.
+    fn cpu_usage_row(text: &str) -> String {
+        text.lines()
+            .find(|line| line.trim_start().starts_with("CPU usage"))
+            .map(|line| {
+                line.trim()
+                    .trim_start_matches("CPU usage")
+                    .trim()
+                    .to_string()
+            })
+            .expect("a CPU usage row")
+    }
+
     fn now_minus(seconds: f64) -> f64 {
         utc::now_unix_seconds().unwrap() - seconds
     }
@@ -1770,6 +1792,67 @@ mod tests {
         assert_eq!(resolved.incident.recorded_at_unix_s, None);
         let text = report_text(&resolved.incident, &resolved.documents, "path");
         assert!(text.contains("Recorded: not recorded"));
+    }
+
+    #[test]
+    fn a_measured_cpu_percent_is_shown_and_exported() {
+        let t = Temp::new();
+        let dir = write_bundle(
+            &t.0,
+            "incident-000000001000s",
+            Some(1_762_398_845.0),
+            &[],
+            true,
+        );
+        edit_manifest(&dir, |manifest| {
+            manifest["interval"]["cpu_percent"] = serde_json::json!(37.5);
+        });
+        let resolved = resolve(&t.0, "latest").unwrap();
+        let text = report_text(&resolved.incident, &resolved.documents, "path");
+        assert_eq!(cpu_usage_row(&text), "37.5% of one CPU");
+        // `export --format markdown` renders the same interval, so it must
+        // not say "not measured" either.
+        let exported = markdown(&resolved.incident, &resolved.documents);
+        assert_eq!(cpu_usage_row(&exported), "37.5% of one CPU");
+    }
+
+    #[test]
+    fn unavailable_cpu_accounting_reads_not_measured_not_zero() {
+        // A bundle whose accounting was unavailable says so; zero would claim
+        // the process was idle over the interval.
+        let t = Temp::new();
+        let dir = write_bundle(
+            &t.0,
+            "incident-000000001000s",
+            Some(now_minus(60.0)),
+            &[],
+            true,
+        );
+        edit_manifest(&dir, |manifest| {
+            manifest["interval"]["cpu_percent"] = Value::Null;
+        });
+        let resolved = resolve(&t.0, "latest").unwrap();
+        let text = report_text(&resolved.incident, &resolved.documents, "path");
+        assert_eq!(cpu_usage_row(&text), "not measured");
+    }
+
+    #[test]
+    fn an_older_manifest_without_cpu_percent_still_reads_not_measured() {
+        // Bundles written before the manifest interval carried the field have
+        // no key at all, which reads the same as an unavailable measurement.
+        let t = Temp::new();
+        write_bundle(
+            &t.0,
+            "incident-000000001000s",
+            Some(now_minus(60.0)),
+            &[],
+            true,
+        );
+        let resolved = resolve(&t.0, "latest").unwrap();
+        let interval = resolved.incident.interval.as_ref().expect("interval");
+        assert!(interval.get("cpu_percent").is_none());
+        let text = report_text(&resolved.incident, &resolved.documents, "path");
+        assert_eq!(cpu_usage_row(&text), "not measured");
     }
 
     #[test]
