@@ -51,7 +51,7 @@ re-running the benchmark.
 ## Baseline
 
 The committed baseline (`bench/baseline-6.12.115-tcg-4cpu.json`) was produced by
-the `Collector overhead benchmark` CI job (run 41962142998, 2026-02) on the
+the `Collector overhead benchmark` CI job (run 41962142998, 2026-11-05) on the
 pinned 6.12.115 kernel under TCG with four vCPUs, and the gate was validated by
 run 41966031153 on PR #84, using the same
 `BENCH_DURATION`, `BENCH_REPETITIONS` and `BENCH_WARMUP` as the gate. It must be
@@ -92,10 +92,10 @@ check JSON even on failure. The benchmark job remains report-only on
 ## Demonstrating the gate
 
 `tools/test-bench-check.sh` feeds synthetic reports to the checker. It shows
-that a stable candidate passes, a 3× collector CPU increase fails, a 50%
-throughput drop fails, excess event loss fails, an invalid run fails, a missing
-mode fails, and an accelerator mismatch fails. It also proves that the
-report-only p95 change does not fail the gate.
+that a stable candidate passes, a 3× collector CPU increase is recorded as
+`report-only` and passes, a 50% throughput drop fails, excess event loss
+fails, an invalid run fails, a missing mode fails, and an accelerator mismatch
+fails. It also proves that the report-only p95 change does not fail the gate.
 
 The checker is not a substitute for a real regression test: the calibration
 data above, and the deliberate-regression fixture, are what justify enabling a

@@ -73,8 +73,9 @@ latency-sensitive workload.
 ## CI
 
 The `Collector overhead benchmark` job runs on `schedule`,
-`workflow_dispatch`, or a PR labelled `benchmark`. It builds the pinned
-6.12.115 kernel, runs one repetition per mode under TCG with four vCPUs, and
+`workflow_dispatch`, or a PR labelled `benchmark` or `benchmark-gate`. It
+builds the pinned 6.12.115 kernel, runs one repetition per mode under TCG with
+four vCPUs, and
 uploads the report. It is report-only: functional failures fail
 the job, but the timings are not compared to a threshold until a matching
 baseline has been calibrated.
