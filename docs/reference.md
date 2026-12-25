@@ -86,13 +86,15 @@ run is restored.
 threshold can produce a bundle. Without it a trigger firing every interval
 writes a bundle every interval, each covering nearly the same window, which
 costs writing and says nothing new. Intervals inside the cooldown are still
-recorded, their signals are still counted in `incidents written`, and the next
-bundle's window contains them; the report prints how many firing intervals the
-cooldown held back. `0s` writes every firing interval. A cooldown longer than
-`--window` would let a throttled interval roll out of the window before the next
-bundle could contain it, so it is shortened to the window and the recorder says
-so on startup. The cooldown is per run: a restarted recorder may write one
-bundle as soon as it trips, even if the previous run wrote one a moment before.
+recorded and the next bundle's window contains them, but they are not counted
+in `incidents written`: that counts bundles actually written. The report prints
+how many firing intervals the cooldown held back, and the JSON report carries
+the same count as `incidents_throttled`. `0s` writes every firing interval. A
+cooldown longer than `--window` would let a throttled interval roll out of the
+window before the next bundle could contain it, so it is shortened to the
+window and the recorder says so on startup. The cooldown is per run: a
+restarted recorder may write one bundle as soon as it trips, even if the
+previous run wrote one a moment before.
 
 The first interval is recorded and checked by every enabled trigger like any
 other interval, so a run that lasts one `--interval` records one interval and
@@ -300,9 +302,14 @@ Unavailable measurements in v2 can be `null`; do not interpret `null` as zero:
   microseconds. `max_us` stays exact.
 - `diagnose` reports `data.measured.tcp_available` and `tcp_reason`, plus
   `net_rtt_p95_us`, `net_connect_p95_us`, `net_connects`,
-  `net_connect_failures`, `retrans_per_second`. All TCP fields are `null` when
-  attribution is unavailable, and the ranking then falls back to
-  independently measured off-CPU socket waits. `cpu_available` says whether
+  `net_connect_failures`, `retrans_per_second`. When attribution is
+  unavailable, the fields that depend on attributed ownership (`net_samples`,
+  `retransmissions`, `retrans_ratio`, `retrans_per_second`, `net_rtt_p95_us`,
+  and `net_connect_p95_us`) are `null`, and the ranking then falls back to
+  independently measured off-CPU socket waits. `net_connects` and
+  `net_connect_failures` stay numeric even then: they come from the target's
+  own connection-creation events, which are observed independently of procfs
+  ownership. `cpu_available` says whether
   `cpu_percent` was read from the target's accounting counters, and
   `io_slow_available` says whether `io_slow` was counted; when the count is
   unavailable the evidence leaves the slow-threshold clause out rather than
@@ -329,17 +336,19 @@ Unavailable measurements in v2 can be `null`; do not interpret `null` as zero:
   between the same accounting samples, independently of restored history.
 
 Incident reader documents use v3 and do not follow the report envelope: they
-describe a directory or a bundle, not a process run. They embed the bundle's
-own documents verbatim (raw JSON, not a re-serialization) so a consumer reads
-exactly what the recorder wrote. `incidents.list` reports `directory_exists`,
-the applied filters, `count`/`total`, `unreadable_count` (every unreadable
-bundle in the directory), `unreadable_shown` (how many are in the returned
-`incidents` list), `excluded_unreadable` (how many were left out, matching the
-text "Not shown" note), `excluded_without_timestamp`, and a `skipped` list with
-a reason per entry. `incidents.show` reports the file list, the missing files,
-and the documents. `incidents.summary` reports counts, the observed time range,
-trigger and top-cause counts, and `share_of: "readable bundles"` for its
-shares. `counts.bundles` is the directory total; `counts.window_bundles` is the
+describe a directory or a bundle, not a process run. Like every other command's
+JSON report they are emitted on one line. They embed the bundle's own documents
+as recorded (the recorded JSON values, not recomputed) inside that line; the
+embedding is unchanged, though the reader's single-line serialization does not
+preserve the documents' original indentation. `incidents.list` reports
+`directory_exists`, the applied filters, `count`/`total`, `unreadable_count`
+(every unreadable bundle in the directory), `unreadable_shown` (how many are in
+the returned `incidents` list), `excluded_unreadable` (how many were left out,
+matching the text "Not shown" note), `excluded_without_timestamp`, and a
+`skipped` list with a reason per entry. `incidents.show` reports the file list,
+the missing files, and the documents. `incidents.summary` reports counts, the
+observed time range, trigger and top-cause counts, and `share_of: "readable
+bundles"` for its shares. `counts.bundles` is the directory total; `counts.window_bundles` is the
 set `counts.readable` and `counts.unreadable` partition, so
 `readable + unreadable == window_bundles` always holds (and equals `bundles`
 when no `--since` is used).

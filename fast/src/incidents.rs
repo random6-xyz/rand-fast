@@ -7,8 +7,8 @@
 //! re-deriving any of them here would produce a number that no longer matches
 //! what was recorded, and an operator comparing two bundles would have no way
 //! to know which one had been recomputed. So the JSON outputs embed the
-//! on-disk documents verbatim (as raw JSON, not a re-serialization) and the
-//! text outputs print the recorded values.
+//! on-disk documents (the recorded JSON values, not recomputed) and the text
+//! outputs print the recorded values.
 //!
 //! # Absence is reported, never filled in
 //!
@@ -745,8 +745,11 @@ fn resolved_dir(dir: &Path, name: &str) -> String {
     dir.join(name).display().to_string()
 }
 
+/// Prints one reader document on a single line, like every other command's
+/// JSON report. Bundle documents embedded in it are serialized as part of the
+/// same line.
 fn print_json(document: &Value) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(document)?);
+    println!("{}", serde_json::to_string(document)?);
     Ok(())
 }
 
@@ -1219,7 +1222,7 @@ fn export_json(incident: &Incident, documents: &Documents) -> Result<String> {
             summary_text: documents.summary.as_ref(),
         },
     });
-    Ok(format!("{}\n", serde_json::to_string_pretty(&document)?))
+    Ok(format!("{}\n", serde_json::to_string(&document)?))
 }
 
 fn markdown(incident: &Incident, documents: &Documents) -> String {
@@ -2086,7 +2089,7 @@ mod tests {
     }
 
     #[test]
-    fn json_export_embeds_the_documents_verbatim() {
+    fn json_export_embeds_the_documents_on_one_line() {
         let t = Temp::new();
         write_bundle(
             &t.0,
@@ -2097,13 +2100,16 @@ mod tests {
         );
         let resolved = resolve(&t.0, "latest").unwrap();
         let text = export_json(&resolved.incident, &resolved.documents).unwrap();
-        assert!(text.contains("rand-fast/v2\""));
-        assert!(text.contains("row for Disk I/O"));
-        // The raw document keeps its own key order and whitespace instead of
-        // being re-serialized from a parsed map.
-        assert!(text.contains("\"schema\": \"rand-fast/v2\""));
+        assert_eq!(text.trim_end().lines().count(), 1, "{text}");
         let document: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(document["command"], "incidents.export");
+        // The bundle documents remain embedded as JSON values, even though the
+        // reader serializes its whole document on one line.
+        assert_eq!(document["bundle"]["manifest"]["schema"], "rand-fast/v2");
+        assert_eq!(
+            document["bundle"]["diagnosis"]["causes"][0]["cause"],
+            "Disk I/O"
+        );
         assert_eq!(
             document["bundle"]["summary_text"],
             "Incident at 123s into the recording\n"

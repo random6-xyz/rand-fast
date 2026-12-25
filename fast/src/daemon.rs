@@ -1571,8 +1571,9 @@ fn tick_with_target_cpu(
     entry.fired = fired.clone();
     // A trigger that stays hot fires on every interval, and each firing would
     // write a bundle over the same window. Inside the cooldown the interval is
-    // still recorded and its signals still counted; only the duplicate bundle
-    // is skipped, and the next bundle's window covers the interval.
+    // still recorded and its signals stay in the recorded interval; only the
+    // duplicate bundle is skipped, and the next bundle's window covers the
+    // interval. The skipped firing is counted as throttled, not as written.
     let throttled = incident_is_throttled(incidents.last_written_at, at, effective_cooldown(args));
     // The incident file is written before the entry goes into the ring, so a
     // bundle that exists always has its triggering interval in it.
@@ -3744,6 +3745,84 @@ mod audit_tests {
             causes(&diagnosis).is_empty(),
             "an interval with no measurements must rank nothing: {diagnosis}"
         );
+    }
+
+    #[test]
+    fn throttled_firing_intervals_are_reported_separately_from_incidents_written() {
+        // docs/reference.md used to claim throttled intervals' signals are
+        // counted in `incidents written`. That count is bundles actually
+        // written; firing intervals held back by the cooldown are counted in
+        // `incidents_throttled` and in the cooldown line instead.
+        let dir = std::env::temp_dir().join(format!(
+            "fast-audit-cooldown-counters-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut args = args(&dir);
+        args.min_incident_interval = Duration::from_secs(60);
+        args.trigger_sched_p95 = "10ms".parse().expect("threshold");
+        let mut state = state();
+        let started = Instant::now();
+        for second in 1..=4 {
+            tick(
+                args.pid,
+                started,
+                Duration::from_secs(second),
+                vec![(
+                    "sched",
+                    serde_json::json!({"p95_us": 90_000, "samples": 100}),
+                )],
+                &mut state,
+                &args,
+            )
+            .unwrap();
+        }
+        let firing_intervals = state
+            .ring
+            .entries()
+            .filter(|entry| !entry.fired.is_empty())
+            .count() as u64;
+        assert!(
+            firing_intervals >= 2,
+            "need a fired interval and a throttled one"
+        );
+        assert_eq!(state.incidents.total, 1);
+        assert_eq!(state.incidents.throttled, firing_intervals - 1);
+        assert_eq!(
+            state.incidents.total + state.incidents.throttled,
+            firing_intervals,
+            "every firing interval is either written or throttled"
+        );
+        assert_eq!(
+            state.incidents.signals(),
+            vec![(Signal::SchedulerP95, 1)],
+            "the per-signal tally counts written bundles, not throttled firings"
+        );
+
+        let report = serde_json::to_value(crate::json_payloads::daemon_json(
+            &state.ring,
+            0.0,
+            0,
+            0,
+            state.ticks,
+            state.incidents.total,
+            state.incidents.write_failures,
+            state.incidents.rotation_failures,
+            state.incidents.skipped,
+            effective_cooldown(&args),
+            state.incidents.throttled,
+            state.incident_write_failed,
+            &args.output.display().to_string(),
+        ))
+        .unwrap();
+        assert_eq!(report["incidents_written"], 1);
+        assert_eq!(report["incidents_throttled"], firing_intervals - 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -933,6 +933,45 @@ mod tests {
     }
 
     #[test]
+    fn diagnose_json_nulls_attributed_tcp_fields_and_keeps_creation_counts() {
+        // docs/reference.md used to say every TCP field is null without
+        // attribution. The attributed measurements are null, but connection
+        // creation events are attributed by the kernel's own connect tracking,
+        // so the connect counts are still real measurements.
+        let evidence = Evidence {
+            net_samples: 123,
+            retransmissions: 9,
+            retrans_ratio: Some(0.5),
+            retrans_per_second: Some(1.5),
+            net_rtt_p95_us: Some(1_000),
+            net_connect_p95_us: Some(2_000),
+            net_connects: 4,
+            net_connect_failures: 1,
+            tcp_available: false,
+            tcp_reason: Some("no sockets attributable to the target".to_string()),
+            ..Evidence::default()
+        };
+        let value = value_of(&diagnose_json(&evidence));
+        let measured = &value["measured"];
+        assert_eq!(measured["tcp_available"], false);
+        for field in [
+            "net_samples",
+            "retransmissions",
+            "retrans_ratio",
+            "retrans_per_second",
+            "net_rtt_p95_us",
+            "net_connect_p95_us",
+        ] {
+            assert!(
+                measured[field].is_null(),
+                "{field} must be null without attribution: {measured}"
+            );
+        }
+        assert_eq!(measured["net_connects"], 4);
+        assert_eq!(measured["net_connect_failures"], 1);
+    }
+
+    #[test]
     fn diagnose_json_uses_null_for_unavailable_fault_rates() {
         let evidence = Evidence::default();
         let value = value_of(&diagnose_json(&evidence));
