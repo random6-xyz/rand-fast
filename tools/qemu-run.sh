@@ -26,7 +26,9 @@
 #   SKIP_BUILD  1 skips `cargo build --release`; the binaries must already
 #               exist in target/release (default 0)
 #   ACCEL      auto, kvm or tcg (default auto: KVM when /dev/kvm is usable)
-#   QEMU_SMOKE_CASE  all or tcp-ownership (default all)
+#   QEMU_SMOKE_CASE  all, tcp-ownership or bench (default all); bench runs the
+#               paired collector overhead benchmark in the guest instead of the
+#               smoke matrix
 #
 # Exit status: 0 when the guest smoke run succeeded, 1 otherwise.
 set -u

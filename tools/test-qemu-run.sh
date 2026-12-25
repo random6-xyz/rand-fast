@@ -34,6 +34,22 @@ if help_output=$(sh "$QEMU_RUN" --help 2>&1); then
             FAILURES=$((FAILURES + 1))
         fi
     done
+    # The QEMU_SMOKE_CASE line must name every value the case guard accepts,
+    # not only the smoke cases: `bench` runs the paired benchmark in the guest
+    # and the header used to list `all` and `tcp-ownership` alone.
+    guard=$(sed -n 's/^case "\$QEMU_SMOKE_CASE" in \([^)]*\)).*/\1/p' "$QEMU_RUN")
+    if [ -z "$guard" ]; then
+        echo "test-qemu-run: FAIL could not read the QEMU_SMOKE_CASE guard"
+        FAILURES=$((FAILURES + 1))
+    else
+        case_help=$(printf '%s\n' "$help_output" | grep -F -- 'QEMU_SMOKE_CASE' | head -n 1)
+        for value in $(printf '%s\n' "$guard" | tr '|' ' '); do
+            if ! printf '%s\n' "$case_help" | grep -Fq -- "$value"; then
+                echo "test-qemu-run: FAIL the QEMU_SMOKE_CASE help line omits '$value'"
+                FAILURES=$((FAILURES + 1))
+            fi
+        done
+    fi
     if printf '%s\n' "$help_output" | grep -Fq 'not attached'; then
         echo "test-qemu-run: FAIL --help still says the TCP programs are not attached"
         FAILURES=$((FAILURES + 1))
@@ -79,6 +95,21 @@ else
         echo "test-qemu-run: missing duration value rejected"
     else
         echo "test-qemu-run: FAIL missing duration had unexpected result (status=$status)"
+        printf '%s\n' "$output"
+        FAILURES=$((FAILURES + 1))
+    fi
+fi
+
+# A smoke case the guard does not know must be rejected, not treated as `all`.
+if output=$(QEMU_SMOKE_CASE=bogus sh "$QEMU_RUN" 2>&1); then
+    echo "test-qemu-run: FAIL invalid QEMU_SMOKE_CASE was accepted"
+    FAILURES=$((FAILURES + 1))
+else
+    status=$?
+    if [ "$status" -eq 2 ] && printf '%s\n' "$output" | grep -Fq 'invalid QEMU_SMOKE_CASE'; then
+        echo "test-qemu-run: invalid QEMU_SMOKE_CASE rejected"
+    else
+        echo "test-qemu-run: FAIL invalid QEMU_SMOKE_CASE had unexpected result (status=$status)"
         printf '%s\n' "$output"
         FAILURES=$((FAILURES + 1))
     fi
