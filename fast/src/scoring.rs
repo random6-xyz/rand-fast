@@ -1107,6 +1107,27 @@ mod tests {
     }
 
     #[test]
+    fn cpu_usage_beyond_a_full_core_is_clamped_at_saturation() {
+        // Two cores on a multi-CPU host is 200% of one CPU; the ramp clamps
+        // at a full core as score_cpu documents, so it ranks the same as one
+        // full core.
+        let one_core = Evidence {
+            cpu_samples: 1_000,
+            cpu_percent: 100.0,
+            ..idle()
+        };
+        let two_cores = Evidence {
+            cpu_percent: 200.0,
+            ..one_core.clone()
+        };
+        let one = score_cpu(&one_core).unwrap();
+        let two = score_cpu(&two_cores).unwrap();
+        assert_eq!(one.severity, 1.0);
+        assert_eq!(two.severity, 1.0);
+        assert_eq!(two.severity, one.severity);
+    }
+
+    #[test]
     fn unmeasured_slow_io_count_is_left_out_of_the_evidence() {
         // The p99 alone still ranks Disk I/O, but a count that was never
         // taken must not be printed as zero.

@@ -13,7 +13,7 @@ scenario_measured_0='cpu_percent'
 scenario_expected_0='CPU contention'
 scenario_bg_0_count=0
 scenario_check_0() {
-    measured_min cpu_percent 5
+    measured_min cpu_percent 50
     top1_any 'CPU contention'
     report_ops_min 1
 }

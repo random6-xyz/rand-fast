@@ -27,7 +27,7 @@
       "expect": {
         "measured": {
           "cpu_percent": {
-            "min": 5
+            "min": 50
           }
         },
         "top1": [

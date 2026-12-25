@@ -345,8 +345,9 @@ pub struct CpuJson {
     pub samples: u64,
     /// Records the kernel dropped from the perf buffer.
     pub lost_events: u64,
-    /// On-CPU usage as a percentage of one CPU. Absent when /proc could not
-    /// be read, which is a different thing from zero.
+    /// On-CPU usage as a percentage of one CPU; values above 100 mean the
+    /// process used more than one core. Absent when /proc could not be read,
+    /// which is a different thing from zero.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_pct: Option<f64>,
     /// The hottest stacks, most samples first.

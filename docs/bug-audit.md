@@ -538,9 +538,53 @@ scenario pins it.
 owner. `listener_port` still means the port the connection was accepted on;
 with the fix it is the local port.
 
+### 16. `fast cpu` and `fast diagnose` reported CPU usage as a share of the machine
+
+**Site:** `fast/src/cpu.rs` (`CpuStats::cpu_percent`, `read_system_ticks`).
+
+`cpu_percent` divided the target's CPU tick delta by the delta of `/proc/stat`'s
+aggregate `cpu ` line, which sums every online CPU. Every consumer documents
+the number as a percentage of one CPU: `json_payloads.rs` (`usage_pct`),
+`scoring.rs` (`CPU_BUSY_SHARE`, the "of one CPU" evidence line),
+`docs/reference.md` (`--trigger-cpu`) and `daemon::interval_cpu_percent`,
+which divides by `hz` and elapsed wall time. On an N-CPU host the two scales
+differ by N: a process pegging one core reported 8.3% on a 12-CPU host,
+`score_cpu` ranked CPU contention at 0.09, `fast cpu`'s `p > 80.0` saturation
+branch was unreachable, and the recorder and diagnosis disagreed about the
+same process.
+
+**Reproduction:**
+`cpu::tests::audit_cpu_usage_is_a_percentage_of_one_cpu` feeds synthetic
+`/proc/stat` snapshots for 1, 2 and 12 CPUs where one core burns 100 ticks at
+hz = 100 (the aggregate line grows by `hz * ncpu`, the process by `hz`); before
+the change the percentage was `100 / ncpu` instead of `100.0`.
+`cpu::tests::two_cores_report_two_hundred_percent` pins the multithreaded
+value, `cpu::tests::unreadable_proc_stat_leaves_usage_absent_not_zero` pins
+the absent reading, and
+`scoring::tests::cpu_usage_beyond_a_full_core_is_clamped_at_saturation` pins
+the ramp clamp. `cpu::tests::cpu_percent_calc` previously asserted the
+machine-share arithmetic and now asserts that 100 ticks over one CPU's 100
+ticks is 100%, its documented meaning.
+
+**Fix:** `/proc/stat` is read as the aggregate total plus the count of per-CPU
+lines (`cpu0`, `cpu1`, ...), and the denominator is the aggregate delta
+divided by that CPU count — one CPU's worth of ticks over the window, computed
+from the delta so snapshot rounding does not leak into the ratio.
+`CpuStats::cpu_percent` divides by that one-CPU delta, so a full core is 100%
+at any CPU count and two cores are 200%; an unreadable or per-CPU-line-less
+`/proc/stat` still leaves the reading absent, not zero. `fast cpu`'s report
+says "of one CPU" and prints ticks per CPU, its saturation line and
+`score_cpu` now see the documented one-CPU share, and a busy one-core target's
+severity rises by the CPU count until the ramp saturates at one full core as
+`score_cpu`'s comment says. The `cpu-saturation` scenario's `cpu_percent`
+floor is raised from 5 to 50 in `tools/scenarios.json` (regenerated
+`tools/scenarios.sh`) so the QEMU gate checks the one-CPU scale; the idle
+control's ceiling of 20 stays, because a sleeper waking every 50 ms still uses
+a small fraction of one core.
+
 ## Not reproduced
 
-### 16. Daemon restore and rotation accounting
+### 17. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -561,7 +605,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 17. TCP ownership attribution
+### 18. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.
