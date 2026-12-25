@@ -4,8 +4,8 @@
 # The privileged eBPF checks need a real kernel and root, which the developer
 # host does not provide. This script builds a self-contained initramfs-only
 # guest around tools/qemu-guest-init.sh, boots it under KVM, and prints the
-# recorded results without host sudo. Enabled collectors exercise the eBPF
-# verifier; the intentionally disabled TCP programs are not attached.
+# recorded results without host sudo. Enabled collectors, including the TCP
+# programs, exercise the eBPF verifier.
 #
 # Usage:
 #   tools/qemu-run.sh                 # build, boot, print results
@@ -30,6 +30,11 @@
 #
 # Exit status: 0 when the guest smoke run succeeded, 1 otherwise.
 set -u
+
+usage() {
+    awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
+}
+
 # The guest rootfs must look like a normal Linux rootfs: the incident store
 # rejects ancestors that group/others can rewrite, and a permissive caller
 # umask would otherwise leak into every staged directory.
@@ -83,7 +88,7 @@ while [ "$#" -gt 0 ]; do
         shift
         ;;
     -h|--help)
-        sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+        usage
         exit 0
         ;;
     *) echo "qemu-run: unknown argument: $1" >&2; exit 2 ;;
@@ -180,31 +185,6 @@ awk '/=> \//{print $3}' "$OUT_DIR/ldd.txt" | while read -r lib; do
     cp "$lib" "$STAGE/lib/" 2>/dev/null || true
 done
 log "staged loader $(basename "$LOADER") and $(awk '/=> \//{print $3}' "$OUT_DIR/ldd.txt" | wc -l) libraries"
-
-# The network checks read the kernel's own RTT estimate with `ss -ti`, which
-# cross-checks the value rand-fast reports. busybox has no `ss` at all, so the
-# real iproute2 binary is staged with its shared libraries and a symlink in
-# /bin so the guest init finds it regardless of PATH. A missing tool is not
-# fatal: the matrix reports the skip and the affected check is skipped.
-stage_iproute2_tool() {
-    tool="$1"
-    bin=$(command -v "$tool" 2>/dev/null) || return 1
-    [ -x "$bin" ] || return 1
-    mkdir -p "$STAGE/sbin" "$STAGE/lib"
-    cp "$bin" "$STAGE/sbin/$tool"
-    ln -sf "/sbin/$tool" "$STAGE/bin/$tool"
-    ldd "$bin" > "$OUT_DIR/ldd-$tool.txt" 2>/dev/null || true
-    awk '/=> \//{print $3} /^\//{print $1}' "$OUT_DIR/ldd-$tool.txt" 2>/dev/null \
-        | while read -r lib; do
-            [ -f "$lib" ] || continue
-            cp "$lib" "$STAGE/lib/" 2>/dev/null || true
-        done
-    log "staged $tool with $(awk '/=> \//{print $3}' "$OUT_DIR/ldd-$tool.txt" 2>/dev/null | wc -l) libraries"
-    return 0
-}
-
-stage_iproute2_tool ss \
-    || log "WARNING: ss not found on the host; the RTT cross-check will be skipped"
 
 cp "$ROOT/tools/qemu-smoke.sh" "$STAGE/tools/qemu-smoke.sh"
 cp "$ROOT/tools/scenarios.sh" "$STAGE/tools/scenarios.sh"

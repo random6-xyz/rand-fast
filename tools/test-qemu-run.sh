@@ -23,6 +23,39 @@ run_help_case separated-duration --duration 10s --help
 run_help_case equals-duration --duration=10s --help
 run_help_case keep-and-duration --keep --duration 10s --help
 
+# --help must print the whole header: every documented option and the exit
+# status, not a truncated slice that drops SKIP_BUILD/ACCEL/QEMU_SMOKE_CASE.
+if help_output=$(sh "$QEMU_RUN" --help 2>&1); then
+    for token in 'Usage:' '--keep' '--duration' 'FAST' 'KERNEL' 'CPUS' \
+        'MEM_MB' 'OUT_DIR' 'DURATION' 'RANK_EVAL' 'RANK_REPETITIONS' \
+        'QEMU_TIMEOUT' 'SKIP_BUILD' 'ACCEL' 'QEMU_SMOKE_CASE' 'Exit status:'; do
+        if ! printf '%s\n' "$help_output" | grep -Fq -- "$token"; then
+            echo "test-qemu-run: FAIL --help omitted '$token'"
+            FAILURES=$((FAILURES + 1))
+        fi
+    done
+    if printf '%s\n' "$help_output" | grep -Fq 'not attached'; then
+        echo "test-qemu-run: FAIL --help still says the TCP programs are not attached"
+        FAILURES=$((FAILURES + 1))
+    fi
+    if printf '%s\n' "$help_output" | grep -Fq 'set -u'; then
+        echo "test-qemu-run: FAIL --help printed script code instead of the header"
+        FAILURES=$((FAILURES + 1))
+    fi
+else
+    status=$?
+    echo "test-qemu-run: FAIL --help exited $status"
+    printf '%s\n' "$help_output"
+    FAILURES=$((FAILURES + 1))
+fi
+
+# The smoke matrix never runs ss, so the runner must not stage it or promise an
+# RTT cross-check that does not exist.
+if grep -Eq 'stage_iproute2_tool|RTT cross-check|ss -ti' "$QEMU_RUN"; then
+    echo "test-qemu-run: FAIL qemu-run still stages ss for a cross-check that never runs"
+    FAILURES=$((FAILURES + 1))
+fi
+
 if output=$(sh "$QEMU_RUN" --definitely-unknown 2>&1); then
     echo "test-qemu-run: FAIL unknown option was accepted"
     FAILURES=$((FAILURES + 1))
@@ -72,4 +105,4 @@ if [ "$FAILURES" -ne 0 ]; then
     echo "test-qemu-run: $FAILURES failure(s)" >&2
     exit 1
 fi
-echo "test-qemu-run: all argument parsing cases passed"
+echo "test-qemu-run: all argument parsing and help cases passed"

@@ -588,9 +588,52 @@ the QEMU ranking check and those two scenarios now require the futex or disk
 cause to be measured and ranked, allowing CPU contention to lead, instead of
 requiring the old machine-share top-1 order.
 
+### 17. The QEMU gate tooling was weaker than it documents
+
+**Site:** `tools/check-qemu-results.sh` (`require`, option parsing),
+`tools/qemu-run.sh` (header, `--help`, `stage_iproute2_tool`).
+
+Three defects and one piece of dead staging:
+
+- `require()` is a fixed-string substring grep, and the kernel check required
+  `"guest: kernel $kernel"`. Any expected version that was a prefix of the
+  booted release passed: with `guest: kernel 6.12.115` in the log,
+  `--kernel 6.12` reported `PASS (6.12, 1 scenario(s), tcg)` (exit 0), although
+  `docs/development.md` promises the wrong kernel version fails the job.
+- `tools/qemu-run.sh --help` printed `sed -n '2,25p' "$0"` of a 31-line
+  header, dropping `SKIP_BUILD`, `ACCEL`, `QEMU_SMOKE_CASE` and the
+  exit-status line, and the header still claimed "the intentionally disabled
+  TCP programs are not attached" even though `check_tcp_ownership` attaches
+  them and the auditor fails the cell on any `SKIP`.
+  `tools/test-qemu-run.sh` only asserted exit 0.
+- `tools/check-qemu-results.sh` read every option value as `$2` under
+  `set -u`, so `sh tools/check-qemu-results.sh --log` died with
+  `tools/check-qemu-results.sh: 23: 2: parameter not set` (exit 2) instead of
+  the usage message.
+- `tools/qemu-run.sh` staged `ss` and its libraries into every initramfs for
+  a "kernel RTT cross-check" that `tools/qemu-smoke.sh` never performs (no
+  `ss` anywhere in it), and promised a skip the auditor now rejects.
+
+**Reproduction:** `tools/test-qemu-ci.sh` runs the audit with `--kernel 6.12`
+against a `guest: kernel 6.12.115` log (expected to fail with
+`missing:kernel=6.12`), and invokes each option with no value (expected exit
+2, the option name, the usage block and no `parameter not set`).
+`tools/test-qemu-run.sh` asserts `--help` prints every documented option and
+`Exit status:`, does not claim the TCP programs are unattached, and does not
+mention the `ss` staging. All four cases fail before the change.
+
+**Fix:** the kernel requirement uses a whole-line fixed match (`grep -Fxq` on
+a CR-stripped log, since the serial console can emit CRLF); both scripts print
+their leading comment block through a `usage()` helper, so the header cannot be
+truncated and `--help` no longer leaks `set -u` or the variable assignments; a
+missing option value prints `check-qemu-results: <option> requires a value`
+plus the usage block on stderr and exits 2; the `ss` staging function, its
+call and its comment are removed from `tools/qemu-run.sh` (`tools/qemu-smoke.sh`
+never used `ss`, so the check was never implemented).
+
 ## Not reproduced
 
-### 17. Daemon restore and rotation accounting
+### 18. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -611,7 +654,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 18. TCP ownership attribution
+### 19. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.
