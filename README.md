@@ -33,10 +33,10 @@ retransmission ratio is reported.
 
 Prebuilt archives target Linux x86_64 and embed the eBPF object. Pick a version
 from [GitHub Releases](https://github.com/random6-xyz/rand-fast/releases/latest)
-and replace `v0.4.0` below with that tag.
+and replace `v0.4.1` below with that tag.
 
 ```bash
-VERSION=v0.4.0
+VERSION=v0.4.1
 BASE_URL="https://github.com/random6-xyz/rand-fast/releases/download/${VERSION}"
 ARCHIVE="rand-fast-${VERSION}-linux-x86_64.tar.gz"
 
