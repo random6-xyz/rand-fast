@@ -472,19 +472,37 @@ fn collect_evidence(
         io_p99_us: io_stats.summary().map_or(0, |s| s.p99_ns / 1_000),
         io_slow: io_stats.slow_count(),
         io_slow_available: true,
-        net_samples: net.stats.samples() + net.stats.retrans(),
-        retransmissions: net.stats.retrans(),
+        // Without attribution the kernel's records still cover connections
+        // the target may not own, so they describe nothing about the target.
+        // The document nulls them for publication; the ranking has to see the
+        // same absence, or it acts on numbers the report says were not
+        // measured.
+        net_samples: if net.available {
+            net.stats.samples() + net.stats.retrans()
+        } else {
+            0
+        },
+        retransmissions: if net.available {
+            net.stats.retrans()
+        } else {
+            0
+        },
         tcp_available: net.available,
         tcp_reason: net.reason.clone(),
         retrans_per_second: net.available.then(|| net.stats.retrans() as f64 / seconds),
-        net_rtt_p95_us: net
-            .stats
-            .slowest_endpoints()
-            .first()
-            .map(|endpoint| endpoint.rtt_percentiles().1 as u64),
-        net_connect_p95_us: net
-            .connect_available
-            .then(|| net.stats.connect_percentiles().1 as u64),
+        net_rtt_p95_us: if net.available {
+            net.stats
+                .slowest_endpoints()
+                .first()
+                .map(|endpoint| endpoint.rtt_percentiles().1 as u64)
+        } else {
+            None
+        },
+        net_connect_p95_us: if net.available && net.connect_available {
+            Some(net.stats.connect_percentiles().1 as u64)
+        } else {
+            None
+        },
         net_connects: net.stats.connects(),
         net_connect_failures: net.stats.connect_failures(),
         retrans_ratio: None,
@@ -887,5 +905,193 @@ mod audit_tests {
                 crate::scoring::score(&evidence)
             );
         }
+    }
+}
+
+/// Reproductions for the TCP network defects recorded in `docs/bug-audit.md`.
+#[cfg(test)]
+mod audit_network_findings {
+    use std::time::Duration;
+
+    use fast_common::{ConnEvent, TCP_CONNECT_ESTABLISHED, TcpEvent};
+
+    use super::*;
+
+    /// An IPv4 address in the byte layout the kernel writes.
+    fn address(a: u8, b: u8, c: u8, d: u8) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        bytes[..4].copy_from_slice(&[a, b, c, d]);
+        bytes
+    }
+
+    /// Evidence from a run whose TCP attribution could not be established,
+    /// while the kernel still held the samples it records for every
+    /// connection: a slow round trip, retransmissions and a completed
+    /// handshake, none of which it can tie to the target. `offcpu` stands in
+    /// for the independently measured socket-wait signal.
+    fn evidence_without_attribution(offcpu: &offcpu::OffCpuStats) -> Evidence {
+        let elapsed = Duration::from_secs(1);
+        let saddr = address(10, 0, 0, 1);
+        let daddr = address(10, 0, 0, 2);
+        let mut net_stats = network::NetStats::default();
+        for retrans in [0u8, 1, 1] {
+            runtime::EventHandler::on_event(
+                &mut net_stats,
+                TcpEvent {
+                    tid: 0,
+                    family: fast_common::AF_INET,
+                    retrans,
+                    _pad: 0,
+                    sport: 40_000,
+                    dport: 443,
+                    rtt_us: if retrans == 0 { 250_000 } else { 0 },
+                    snd_cwnd: 10,
+                    rcv_wnd: 4096,
+                    saddr,
+                    daddr,
+                },
+            );
+        }
+        runtime::EventHandler::on_event(
+            &mut net_stats,
+            ConnEvent {
+                family: fast_common::AF_INET,
+                sport: 40_001,
+                dport: 443,
+                result: TCP_CONNECT_ESTABLISHED,
+                _pad: 0,
+                latency_us: 300_000,
+                saddr,
+                daddr,
+            },
+        );
+        assert_eq!(
+            net_stats.samples(),
+            1,
+            "the fixture must carry an RTT sample"
+        );
+        assert_eq!(
+            net_stats.retrans(),
+            2,
+            "the fixture must carry retransmissions"
+        );
+        assert_eq!(
+            net_stats.connects(),
+            1,
+            "the fixture must carry a handshake"
+        );
+
+        let counters = crate::tcp::TcpCounters::default();
+        let report = network::NetReport::for_test_without_ownership(&net_stats, &counters, elapsed);
+        assert!(
+            !report.available,
+            "attribution is unavailable in this fixture"
+        );
+        let summary = runtime::CollectionSummary {
+            elapsed,
+            interrupted: false,
+            process_exited: false,
+        };
+        collect_evidence(
+            &summary,
+            &stats::Statistics::default(),
+            &cpu::CpuStats::default(),
+            &io::IoStats::new(io::DEFAULT_SLOW_THRESHOLD_NS),
+            &report,
+            offcpu,
+            memory::Totals::default(),
+            None,
+            None,
+            memory::Psi::default(),
+            0,
+            0,
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn audit_unavailable_tcp_does_not_rank_network_from_nulled_measurements() {
+        // The kernel records RTT samples, retransmissions and handshakes for
+        // every connection it sees, including the ones the target does not
+        // own. `collect_evidence` passed them on while `tcp_available` said
+        // the measurements were unavailable, so the ranking blamed the network
+        // for numbers the same report published as null.
+        let evidence = evidence_without_attribution(&offcpu::OffCpuStats::default());
+        assert!(!evidence.tcp_available);
+        assert_eq!(
+            evidence.net_samples, 0,
+            "an unavailable TCP sample count must not be published as measured"
+        );
+        assert_eq!(evidence.retransmissions, 0);
+        assert_eq!(evidence.retrans_per_second, None);
+        assert_eq!(evidence.net_rtt_p95_us, None);
+        assert_eq!(evidence.net_connect_p95_us, None);
+
+        let ranked = crate::scoring::score(&evidence);
+        assert!(
+            !ranked.iter().any(|cause| cause.cause == "Network"),
+            "TCP measurements the report calls unavailable must not rank a cause: {ranked:?}"
+        );
+
+        let document =
+            serde_json::to_value(crate::json_payloads::diagnose_json(&evidence)).unwrap();
+        for field in [
+            "net_samples",
+            "retransmissions",
+            "retrans_ratio",
+            "retrans_per_second",
+            "net_rtt_p95_us",
+            "net_connect_p95_us",
+        ] {
+            assert!(
+                document["measured"][field].is_null(),
+                "{field} must stay null in the document"
+            );
+        }
+        assert!(
+            document["causes"].as_array().unwrap().is_empty(),
+            "no cause can be ranked from measurements that were not taken: {}",
+            document["causes"]
+        );
+    }
+
+    #[test]
+    fn audit_unavailable_tcp_still_ranks_measured_socket_waits_and_names_the_signal() {
+        // docs/reference.md: when TCP attribution is unavailable the ranking
+        // falls back to the independently measured off-CPU socket waits, and
+        // the evidence has to say the TCP side was unavailable rather than
+        // zero. That fallback is not what this issue removes.
+        let mut offcpu = offcpu::OffCpuStats::default();
+        for index in 0..crate::scoring::threshold::MIN_WAIT_SAMPLES {
+            offcpu.record_with(
+                fast_common::OffCpuEvent {
+                    wait_ns: 10_000_000,
+                    stack_id: 1,
+                    tid: index as u32,
+                    reason: fast_common::OFFCPU_REASON_UNKNOWN,
+                    _pad: 0,
+                    _pad2: 0,
+                },
+                WaitReason::Network,
+            );
+        }
+        let evidence = evidence_without_attribution(&offcpu);
+        assert_eq!(evidence.offcpu_network_ratio, 1.0);
+
+        let ranked = crate::scoring::score(&evidence);
+        assert_eq!(
+            ranked.first().map(|cause| cause.cause),
+            Some("Network"),
+            "a measured socket wait must still rank: {ranked:?}"
+        );
+        let text = ranked[0].evidence.join("; ");
+        assert!(
+            text.contains("TCP measurements unavailable"),
+            "the evidence must name the unavailable TCP signal: {text}"
+        );
+        assert!(
+            !text.contains("RTT p95") && !text.contains("connect p95"),
+            "no TCP measurement was taken, so none can be quoted: {text}"
+        );
     }
 }
