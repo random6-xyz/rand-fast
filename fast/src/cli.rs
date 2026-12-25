@@ -559,9 +559,10 @@ pub struct DaemonArgs {
     /// each firing would write a bundle from the same window. That is premature
     /// beats rather than evidence: on a host that is over the line for ten
     /// minutes, dozens of near-identical bundles say nothing more than one.
-    /// Intervals inside the cooldown are still recorded and their signals still
-    /// counted, and the next bundle's window contains them, so throttling drops
-    /// duplicate reports, not measurements.
+    /// Intervals inside the cooldown are still recorded and the next bundle's
+    /// window contains them, but no bundle is written for them and they are not
+    /// counted in `incidents written`; the report counts them as throttled.
+    /// Throttling drops duplicate reports, not measurements.
     #[arg(long, default_value = "60s", value_name = "DURATION", value_parser = parse_daemon_duration)]
     pub min_incident_interval: Duration,
 

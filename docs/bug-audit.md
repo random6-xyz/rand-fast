@@ -394,9 +394,33 @@ be recorded (and the cooldown tests to throttle one more interval after it
 writes the first bundle). `docs/reference.md` documents what the first
 interval carries and that CPU usage is unavailable, not zero.
 
+### 12. The incident reader printed multi-line JSON unlike every other command
+
+**Site:** `fast/src/incidents.rs` (`print_json`, `export_json`).
+
+`docs/reference.md` promises that every command accepts `--format json` and
+emits a single-line report, and every other command serializes through
+`json::Envelope::to_line` for line-delimited consumers. The incident reader
+used `serde_json::to_string_pretty` for `list`, `show`, `summary` and `export`,
+so `incidents.* --format json` produced an indented multi-line document and
+broke a consumer that reads one JSON document per line.
+
+**Reproduction:**
+`fast/tests/audit_json_line.rs::audit_incidents_json_output_is_a_single_line`
+writes one bundle and runs `incidents list`, `show`, `summary` and
+`export --format json`, asserting each stdout is one line. Fails before the
+change on the multi-line documents, passes after.
+
+**Fix:** `print_json` and `export_json` serialize the reader document with
+`serde_json::to_string`, one line plus the trailing newline. The v3 schema is
+unchanged, and `show` and `export` still embed the bundle's documents; their
+values are unchanged, though the reader's single-line serialization does not
+preserve the documents' original indentation. `tools/qemu-smoke.sh` greps the
+compact form. Field names and meanings are unchanged.
+
 ## Not reproduced
 
-### 12. Daemon restore and rotation accounting
+### 13. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -417,7 +441,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 13. TCP ownership attribution
+### 14. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.

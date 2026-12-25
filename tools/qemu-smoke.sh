@@ -1626,8 +1626,8 @@ check_incidents() {
         FAILURES=$((FAILURES + 1))
         return
     fi
-    if ! grep -q '"schema": "rand-fast/v3"' "$OUT_DIR/incidents-list.json" ||
-        ! grep -q '"recorded_at_unix_s": [0-9]' "$OUT_DIR/incidents-list.json"; then
+    if ! grep -q '"schema":"rand-fast/v3"' "$OUT_DIR/incidents-list.json" ||
+        ! grep -q '"recorded_at_unix_s":[0-9]' "$OUT_DIR/incidents-list.json"; then
         echo "incidents list --format json: FAIL (missing schema or recorded time)"
         sed 's/^/    /' "$OUT_DIR/incidents-list.json" >&2
         FAILURES=$((FAILURES + 1))
