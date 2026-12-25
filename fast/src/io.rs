@@ -327,19 +327,67 @@ fn device_label(dev: u32) -> String {
     }
 }
 
-fn read_proc_io(pid: u32) -> Result<(u64, u64)> {
-    let content = fs::read_to_string(format!("/proc/{pid}/io"))
-        .with_context(|| format!("failed to read /proc/{pid}/io"))?;
-    let mut rchar = 0u64;
-    let mut wchar = 0u64;
+/// The process's lifetime byte counters from `/proc/<pid>/io`.
+///
+/// Each counter is optional: the kernel prints `rchar:` and `wchar:` only
+/// when it was built with `CONFIG_TASK_IO_ACCOUNTING`, so a missing line is an
+/// unmeasured counter, not a zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ProcIo {
+    /// Bytes the process read over its lifetime (`rchar`).
+    rchar: Option<u64>,
+    /// Bytes the process wrote over its lifetime (`wchar`).
+    wchar: Option<u64>,
+}
+
+/// Parses the `rchar:` and `wchar:` lines of `/proc/<pid>/io`.
+fn parse_proc_io(content: &str) -> ProcIo {
+    let mut io = ProcIo::default();
     for line in content.lines() {
         if let Some(v) = line.strip_prefix("rchar:") {
-            rchar = v.trim().parse().unwrap_or(0);
+            io.rchar = v.trim().parse().ok();
         } else if let Some(v) = line.strip_prefix("wchar:") {
-            wchar = v.trim().parse().unwrap_or(0);
+            io.wchar = v.trim().parse().ok();
         }
     }
-    Ok((rchar, wchar))
+    io
+}
+
+fn read_proc_io(pid: u32) -> Result<ProcIo> {
+    let content = fs::read_to_string(format!("/proc/{pid}/io"))
+        .with_context(|| format!("failed to read /proc/{pid}/io"))?;
+    Ok(parse_proc_io(&content))
+}
+
+/// The window's `rchar`/`wchar` bytes: the difference between the end reading
+/// and the baseline reading.
+///
+/// A counter is available only when both readings carried it, and a reading
+/// that failed is `None` rather than zero. Treating a failed baseline as
+/// `(0, 0)` published the process's lifetime counters as the window's I/O, and
+/// treating a failed end read as the baseline published a fabricated zero.
+/// Counters only grow, so a decrease saturates at zero; a zero the kernel
+/// actually recorded stays zero.
+fn io_delta(baseline: Option<ProcIo>, end: Option<ProcIo>) -> ProcIo {
+    let (Some(baseline), Some(end)) = (baseline, end) else {
+        return ProcIo::default();
+    };
+    ProcIo {
+        rchar: counter_delta(baseline.rchar, end.rchar),
+        wchar: counter_delta(baseline.wchar, end.wchar),
+    }
+}
+
+fn counter_delta(baseline: Option<u64>, end: Option<u64>) -> Option<u64> {
+    Some(end?.saturating_sub(baseline?))
+}
+
+/// Renders one `/proc/<pid>/io` window counter for the text report.
+fn format_proc_bytes(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(bytes) => format!("{bytes} bytes"),
+        None => "unavailable".to_string(),
+    }
 }
 
 fn print_op_split(read: OpStats, write: OpStats, other: OpStats) {
@@ -380,7 +428,9 @@ pub fn run(args: IoArgs) -> Result<()> {
 
     let mut known_tids = BTreeSet::new();
     let mut stats = IoStats::new(threshold.as_nanos() as u64);
-    let (rchar_start, wchar_start) = read_proc_io(pid).unwrap_or((0, 0));
+    // A reading that failed stays absent: the baseline is not zero, and an end
+    // read that failed is not the baseline re-read.
+    let io_baseline = read_proc_io(pid).ok();
     let collection = runtime::run_collection(
         &mut bpf,
         &mut target_tids,
@@ -399,9 +449,7 @@ pub fn run(args: IoArgs) -> Result<()> {
         },
     )?;
 
-    let (rchar_end, wchar_end) = read_proc_io(pid).unwrap_or((rchar_start, wchar_start));
-    let rchar_delta = rchar_end.saturating_sub(rchar_start);
-    let wchar_delta = wchar_end.saturating_sub(wchar_start);
+    let io_window = io_delta(io_baseline, read_proc_io(pid).ok());
 
     if args.format.format == Format::Text {
         println!("PID: {process_name} ({pid})");
@@ -420,7 +468,11 @@ pub fn run(args: IoArgs) -> Result<()> {
             humantime::format_duration(threshold),
             stats.slow
         );
-        println!("rchar: {rchar_delta} bytes, wchar: {wchar_delta} bytes");
+        println!(
+            "rchar: {}, wchar: {}",
+            format_proc_bytes(io_window.rchar),
+            format_proc_bytes(io_window.wchar)
+        );
         println!();
 
         println!("I/O latency");
@@ -500,7 +552,7 @@ pub fn run(args: IoArgs) -> Result<()> {
                 collection.elapsed,
                 collection.interrupted,
                 collection.process_exited,
-                crate::json_payloads::io_json(&stats, rchar_delta, wchar_delta),
+                crate::json_payloads::io_json(&stats, io_window.rchar, io_window.wchar),
             ),
         );
     }
@@ -610,6 +662,95 @@ mod tests {
     fn formats_seconds() {
         assert_eq!(format_ns(1_250_000_000), "1.25 s");
         assert_eq!(format_ns(2_000_000_000), "2.00 s");
+    }
+
+    #[test]
+    fn proc_io_parsing_keeps_absent_keys_absent() {
+        let io = parse_proc_io("rchar: 4096\nwchar: 0\nsyscr: 3\n");
+        assert_eq!(io.rchar, Some(4096));
+        // A zero the kernel recorded is a measurement, not a missing key.
+        assert_eq!(io.wchar, Some(0));
+
+        // A kernel built without CONFIG_TASK_IO_ACCOUNTING prints neither line.
+        assert_eq!(parse_proc_io(""), ProcIo::default());
+        assert_eq!(parse_proc_io("syscr: 0\nsyscw: 0\n"), ProcIo::default());
+        // An unparsable counter is not a zero either.
+        assert_eq!(parse_proc_io("rchar: n/a\nwchar: n/a\n"), ProcIo::default());
+        // One missing key leaves the other counter readable on its own.
+        assert_eq!(
+            parse_proc_io("wchar: 17\n"),
+            ProcIo {
+                rchar: None,
+                wchar: Some(17)
+            }
+        );
+    }
+
+    #[test]
+    fn io_delta_requires_both_readings_and_both_keys() {
+        let baseline = ProcIo {
+            rchar: Some(100),
+            wchar: Some(40),
+        };
+        let end = ProcIo {
+            rchar: Some(250),
+            wchar: Some(90),
+        };
+
+        // Both readings and both keys: the window's difference.
+        assert_eq!(
+            io_delta(Some(baseline), Some(end)),
+            ProcIo {
+                rchar: Some(150),
+                wchar: Some(50)
+            }
+        );
+        // A failed baseline read is not a zero baseline: differencing against it
+        // would publish the process's lifetime counters as the window's I/O.
+        assert_eq!(io_delta(None, Some(end)), ProcIo::default());
+        // A failed end read is not the baseline re-read: that fabricates a zero.
+        assert_eq!(io_delta(Some(baseline), None), ProcIo::default());
+        assert_eq!(io_delta(None, None), ProcIo::default());
+        // Equal readings mean the window really saw nothing: a measured zero
+        // stays zero.
+        assert_eq!(
+            io_delta(Some(end), Some(end)),
+            ProcIo {
+                rchar: Some(0),
+                wchar: Some(0)
+            }
+        );
+        // A key the kernel did not print leaves only that counter unavailable.
+        let partial_baseline = ProcIo {
+            rchar: Some(100),
+            wchar: None,
+        };
+        let partial_end = ProcIo {
+            rchar: Some(250),
+            wchar: None,
+        };
+        assert_eq!(
+            io_delta(Some(partial_baseline), Some(partial_end)),
+            ProcIo {
+                rchar: Some(150),
+                wchar: None
+            }
+        );
+        // Counters only grow; a decrease saturates at zero rather than wrapping.
+        assert_eq!(
+            io_delta(Some(end), Some(baseline)),
+            ProcIo {
+                rchar: Some(0),
+                wchar: Some(0)
+            }
+        );
+    }
+
+    #[test]
+    fn unavailable_proc_io_counters_are_named_in_the_text_report() {
+        assert_eq!(format_proc_bytes(Some(0)), "0 bytes");
+        assert_eq!(format_proc_bytes(Some(4096)), "4096 bytes");
+        assert_eq!(format_proc_bytes(None), "unavailable");
     }
 
     #[test]

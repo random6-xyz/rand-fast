@@ -631,9 +631,44 @@ plus the usage block on stderr and exits 2; the `ss` staging function, its
 call and its comment are removed from `tools/qemu-run.sh` (`tools/qemu-smoke.sh`
 never used `ss`, so the check was never implemented).
 
+### 18. `fast io` reported a lifetime or fabricated zero rchar/wchar
+
+**Site:** `fast/src/io.rs` (`read_proc_io`, `io_delta`, `run`),
+`fast/src/json_payloads.rs` (`IoJson`).
+
+`run` took the baseline as `read_proc_io(pid).unwrap_or((0, 0))` and the end
+reading as `read_proc_io(pid).unwrap_or((rchar_start, wchar_start))`, then
+subtracted the two. Both fallbacks produce a number where no measurement was
+taken. A failed baseline read made the delta the process's whole-lifetime
+counter, reported as the window's I/O; a failed end read, or a `/proc/<pid>/io`
+without `rchar:`/`wchar:` lines (a kernel built without
+`CONFIG_TASK_IO_ACCOUNTING` prints neither), made the delta zero, and the
+report printed "rchar: 0 bytes". `read_proc_io` also parsed an unparsable
+value as zero. `json_payloads.rs` documents both fields as bytes "over the
+window", and the rule this audit applies is that a measurement that was not
+taken is unavailable, never zero.
+
+**Reproduction:** `io::tests::io_delta_requires_both_readings_and_both_keys`
+(a failed baseline, a failed end read, a missing key, equal readings and a
+decreasing counter), `io::tests::proc_io_parsing_keeps_absent_keys_absent`,
+`io::tests::unavailable_proc_io_counters_are_named_in_the_text_report` and
+`json_payloads::tests::undifferenced_proc_io_counters_are_null_not_zero`.
+The old fallbacks were inside `run`, which needs an eBPF load to reach, so
+the differencing is now a helper the tests can call.
+
+**Fix:** `read_proc_io` returns a `ProcIo` whose `rchar`/`wchar` are
+`Option<u64>`, and `io_delta` yields a counter only when neither reading
+failed and both carried the key; `run` keeps each reading as
+`Option<ProcIo>`. `IoJson`'s `rchar_bytes` and `wchar_bytes` are
+`Option<u64>` and serialize as `null` when unavailable, and the text report
+prints `unavailable`. A zero the kernel recorded stays `0`, and a decrease
+still saturates at zero. `fast diagnose` does not read `/proc/<pid>/io`, so
+`fast io` was the only caller. `docs/reference.md` now states that the two
+fields can be `null` and why.
+
 ## Not reproduced
 
-### 18. Daemon restore and rotation accounting
+### 19. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -654,7 +689,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 19. TCP ownership attribution
+### 20. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.

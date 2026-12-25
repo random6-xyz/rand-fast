@@ -274,6 +274,15 @@ read, never zero.
 
 Unavailable measurements in v2 can be `null`; do not interpret `null` as zero:
 
+- `io` is a v1 document and states its one optional measurement the same way:
+  `rchar_bytes` and `wchar_bytes` are the window's difference of
+  `/proc/<pid>/io`'s process-lifetime counters, and each is `null` when either
+  read failed or the kernel printed no `rchar:`/`wchar:` line (a kernel built
+  without `CONFIG_TASK_IO_ACCOUNTING` prints neither). It is never the process's
+  lifetime counter and never zero, while a zero the kernel did record stays `0`.
+  The text report prints `unavailable` for the same case. The v1 fields that
+  were optional from the start (`cpu`'s `usage_pct`, `memory`'s
+  `psi_some_pct` and `psi_full_pct`) are omitted when unmeasured instead.
 - `net` reports `tcp_available` as whether ownership was established, not
   whether traffic happened. A target that holds no TCP socket is available
   with `samples: 0` and an empty `endpoints` array; `tcp_reason` explains every
