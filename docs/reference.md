@@ -146,7 +146,8 @@ and `null` when process accounting was unavailable. The additive v2 fields
 `io_slow` and `net_rtt_samples` travel in both the manifest interval and
 `intervals.json`, and are `null` for intervals written before they existed.
 A bundle written before such a key existed has no such key; `fast incidents
-show` and `export` report missing values as "not measured", never as zero.
+show` and `export` report a key the interval does not carry as "not measured",
+never as zero, and a recorded zero still prints as zero.
 
 ### Output and retention
 
@@ -237,7 +238,11 @@ stricter than a plain directory listing:
 Nothing is recomputed. A bundle's `manifest.json` and `diagnosis.json` are
 reported as recorded; an unavailable measurement stays unavailable and is never
 rendered as zero. A bundle that fails to parse is named with the offending file
-and the command exits 1 rather than printing a plausible report.
+and the command exits 1 rather than printing a plausible report. A complete
+bundle always writes the manifest's `interval` as one object, so a manifest
+whose `interval` is present but not an object is reported as damaged the same
+way; inside the object, each row whose key the interval does not carry reads
+"not measured".
 
 `list` and `summary` exit 0 on a missing or empty directory; `show` and `export`
 exit 1 when there is nothing readable to select. Usage errors exit 2. Rotation
