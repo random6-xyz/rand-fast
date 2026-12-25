@@ -280,12 +280,21 @@ fn read_manifest(incident: &mut Incident, manifest: &Value) {
         .cloned()
         .unwrap_or_default();
     incident.history = manifest.get("history").cloned();
-    if let Some(interval) = manifest.get("interval") {
-        incident.semantics = interval
-            .get("measurement_semantics")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        incident.interval = Some(interval.clone());
+    match manifest.get("interval") {
+        Some(interval @ Value::Object(_)) => {
+            incident.semantics = interval
+                .get("measurement_semantics")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            incident.interval = Some(interval.clone());
+        }
+        // A complete bundle always writes the triggering interval as one
+        // object, so anything else is damage rather than an older shape:
+        // rendering it row by row would guess at what nobody recorded.
+        Some(_) => incident
+            .damage
+            .push(format!("{MANIFEST}: interval is not a JSON object")),
+        None => {}
     }
 }
 
@@ -690,12 +699,13 @@ fn resolve(dir: &Path, requested: &str) -> Result<Resolved> {
         damage: incident.damage.clone(),
     };
     let documents = Documents::load(dir, &incident.name)?;
-    if !documents.damage.is_empty() {
-        bail!(
-            "{} is damaged: {}",
-            incident.name,
-            documents.damage.join("; ")
-        );
+    // Damage the scan found in the manifest counts as well: a document that
+    // parses but does not have the shape the recorder writes is reported, not
+    // rendered around.
+    let mut damage = incident.damage.clone();
+    damage.extend(documents.damage.iter().cloned());
+    if !damage.is_empty() {
+        bail!("{} is damaged: {}", incident.name, damage.join("; "));
     }
     Ok(Resolved {
         incident,
@@ -958,27 +968,27 @@ fn interval_lines(text: &mut String, interval: &Value) {
     row(
         text,
         "scheduler p95",
-        format!("{} µs", number(interval, "sched_p95_us")),
+        optional_micros(interval.get("sched_p95_us")),
     );
     row(
         text,
         "scheduler samples",
-        format!("{}", number(interval, "sched_samples")),
+        optional_count(interval.get("sched_samples")),
     );
     row(
         text,
         "block I/O p99",
-        format!("{} µs", number(interval, "io_p99_us")),
+        optional_micros(interval.get("io_p99_us")),
     );
     row(
         text,
         "block I/O samples",
-        format!("{}", number(interval, "io_samples")),
+        optional_count(interval.get("io_samples")),
     );
     row(
         text,
         "I/O unmatched",
-        format!("{}", number(interval, "io_unmatched")),
+        optional_count(interval.get("io_unmatched")),
     );
     let retrans = interval
         .get("retrans")
@@ -1011,10 +1021,10 @@ fn interval_lines(text: &mut String, interval: &Value) {
     row(
         text,
         "connects",
-        format!(
-            "{} ({} failed)",
-            number(interval, "net_connects"),
-            number(interval, "net_connect_failures")
+        optional_pair(
+            interval.get("net_connects"),
+            interval.get("net_connect_failures"),
+            "failed",
         ),
     );
     row(
@@ -1039,28 +1049,52 @@ fn interval_lines(text: &mut String, interval: &Value) {
     row(
         text,
         "lost events",
-        format!(
-            "{} ({} queued)",
-            number(interval, "lost_events"),
-            number(interval, "queue_lost_events")
+        optional_pair(
+            interval.get("lost_events"),
+            interval.get("queue_lost_events"),
+            "queued",
         ),
     );
     row(
         text,
         "recorder cost",
         format!(
-            "{:.2}% CPU, {}",
+            "{}, {}",
             interval
                 .get("recorder_cpu_pct")
                 .and_then(Value::as_f64)
-                .unwrap_or_default(),
-            crate::daemon::human_bytes(number(interval, "recorder_memory_bytes"))
+                .map(|percent| format!("{percent:.2}% CPU"))
+                .unwrap_or_else(|| "CPU not measured".to_string()),
+            interval
+                .get("recorder_memory_bytes")
+                .and_then(Value::as_u64)
+                .map(crate::daemon::human_bytes)
+                .unwrap_or_else(|| "memory not measured".to_string()),
         ),
     );
 }
 
-fn number(value: &Value, key: &str) -> u64 {
-    value.get(key).and_then(Value::as_u64).unwrap_or_default()
+/// A count the interval may not have recorded. A recorded zero prints as
+/// zero; a key the interval never carried reads "not measured", so a damaged
+/// or older interval is never reported as an idle one.
+fn optional_count(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_u64)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "not measured".to_string())
+}
+
+/// A counted pair such as "0 (0 failed)", where either half may be absent.
+fn optional_pair(count: Option<&Value>, detail: Option<&Value>, label: &str) -> String {
+    match (
+        count.and_then(Value::as_u64),
+        detail.and_then(Value::as_u64),
+    ) {
+        (Some(count), Some(detail)) => format!("{count} ({detail} {label})"),
+        (Some(count), None) => format!("{count} ({label}: not measured)"),
+        (None, Some(detail)) => format!("not measured ({detail} {label})"),
+        (None, None) => "not measured".to_string(),
+    }
 }
 
 fn optional_micros(value: Option<&Value>) -> String {
@@ -1655,15 +1689,23 @@ mod tests {
 
     /// The value the report prints on its `CPU usage` row.
     fn cpu_usage_row(text: &str) -> String {
+        interval_row(text, "CPU usage")
+    }
+
+    /// The value the report prints on one `Interval` row.
+    fn interval_row(text: &str, label: &str) -> String {
         text.lines()
-            .find(|line| line.trim_start().starts_with("CPU usage"))
-            .map(|line| {
-                line.trim()
-                    .trim_start_matches("CPU usage")
-                    .trim()
-                    .to_string()
-            })
-            .expect("a CPU usage row")
+            .find(|line| line.trim_start().starts_with(label))
+            .map(|line| line.trim().trim_start_matches(label).trim().to_string())
+            .unwrap_or_else(|| panic!("a {label} row in:\n{text}"))
+    }
+
+    /// The whole `Interval` block of the text report.
+    fn interval_section(text: &str) -> String {
+        let header = "\nInterval\n";
+        let start = text.find(header).expect("an Interval section") + header.len();
+        let rest = &text[start..];
+        rest[..rest.find("\n\n").unwrap_or(rest.len())].to_string()
     }
 
     fn now_minus(seconds: f64) -> f64 {
@@ -1968,6 +2010,168 @@ mod tests {
         assert!(interval.get("cpu_percent").is_none());
         let text = report_text(&resolved.incident, &resolved.documents, "path");
         assert_eq!(cpu_usage_row(&text), "not measured");
+    }
+
+    #[test]
+    fn audit_a_missing_interval_field_is_absent_not_zero() {
+        // A manifest whose interval carries no key at all recorded no
+        // measurement. Every row must say so; a zero in the report has to be
+        // a zero the recorder measured.
+        let t = Temp::new();
+        let dir = write_bundle(
+            &t.0,
+            "incident-000000001000s",
+            Some(now_minus(60.0)),
+            &[],
+            true,
+        );
+        edit_manifest(&dir, |manifest| {
+            manifest["interval"] = serde_json::json!({});
+        });
+        let resolved = resolve(&t.0, "latest").unwrap();
+        let text = report_text(&resolved.incident, &resolved.documents, "path");
+        let section = interval_section(&text);
+        assert_eq!(interval_row(&text, "scheduler p95"), "not measured");
+        assert_eq!(interval_row(&text, "scheduler samples"), "not measured");
+        assert_eq!(interval_row(&text, "block I/O p99"), "not measured");
+        assert_eq!(interval_row(&text, "block I/O samples"), "not measured");
+        assert_eq!(interval_row(&text, "I/O unmatched"), "not measured");
+        assert_eq!(interval_row(&text, "network RTT p95"), "not measured");
+        assert_eq!(interval_row(&text, "connect p95"), "not measured");
+        assert_eq!(interval_row(&text, "connects"), "not measured");
+        assert_eq!(interval_row(&text, "memory PSI some"), "not measured");
+        assert_eq!(interval_row(&text, "memory PSI full"), "not measured");
+        assert_eq!(interval_row(&text, "CPU usage"), "not measured");
+        assert_eq!(interval_row(&text, "lost events"), "not measured");
+        assert_eq!(
+            interval_row(&text, "recorder cost"),
+            "CPU not measured, memory not measured"
+        );
+        // No row's value may look like a recorded number. The rows are
+        // printed as two spaces, the label padded to 20 columns, one space.
+        for line in section.lines() {
+            let value = &line[23..];
+            assert!(
+                !value.chars().any(|character| character.is_ascii_digit()),
+                "an interval that recorded nothing printed a number: {line}"
+            );
+        }
+        // The markdown export renders the same rows through the same helper.
+        let exported = markdown(&resolved.incident, &resolved.documents);
+        assert_eq!(interval_row(&exported, "scheduler p95"), "not measured");
+        assert_eq!(
+            interval_row(&exported, "recorder cost"),
+            "CPU not measured, memory not measured"
+        );
+    }
+
+    #[test]
+    fn an_interval_missing_one_field_reads_not_measured_for_that_row_only() {
+        // A bundle written before a key existed carries the keys it has; the
+        // missing one reads as absent and its neighbours stay recorded.
+        let t = Temp::new();
+        let dir = write_bundle(
+            &t.0,
+            "incident-000000001000s",
+            Some(now_minus(60.0)),
+            &[],
+            true,
+        );
+        edit_manifest(&dir, |manifest| {
+            let interval = manifest["interval"].as_object_mut().unwrap();
+            interval.remove("sched_p95_us");
+            interval.remove("recorder_memory_bytes");
+            interval.remove("net_connect_failures");
+        });
+        let resolved = resolve(&t.0, "latest").unwrap();
+        let text = report_text(&resolved.incident, &resolved.documents, "path");
+        assert_eq!(interval_row(&text, "scheduler p95"), "not measured");
+        assert_eq!(interval_row(&text, "scheduler samples"), "500");
+        assert_eq!(interval_row(&text, "block I/O p99"), "900 µs");
+        assert_eq!(interval_row(&text, "connects"), "0 (failed: not measured)");
+        assert_eq!(
+            interval_row(&text, "recorder cost"),
+            "0.40% CPU, memory not measured"
+        );
+    }
+
+    #[test]
+    fn a_recorded_zero_in_an_interval_still_prints_as_zero() {
+        // Zero is a measurement: an idle interval must not be confused with
+        // one that recorded nothing.
+        let t = Temp::new();
+        let dir = write_bundle(
+            &t.0,
+            "incident-000000001000s",
+            Some(now_minus(60.0)),
+            &[],
+            true,
+        );
+        edit_manifest(&dir, |manifest| {
+            let interval = manifest["interval"].as_object_mut().unwrap();
+            interval.insert("sched_p95_us".to_string(), serde_json::json!(0));
+            interval.insert("sched_samples".to_string(), serde_json::json!(0));
+            interval.insert("io_p99_us".to_string(), serde_json::json!(0));
+            interval.insert("io_samples".to_string(), serde_json::json!(0));
+            interval.insert("io_unmatched".to_string(), serde_json::json!(0));
+            interval.insert("retrans".to_string(), serde_json::json!(0));
+            interval.insert("net_rtt_p95_us".to_string(), serde_json::json!(0));
+            interval.insert("net_connect_p95_us".to_string(), serde_json::json!(0));
+            interval.insert("net_connects".to_string(), serde_json::json!(0));
+            interval.insert("net_connect_failures".to_string(), serde_json::json!(0));
+            interval.insert("psi_some_pct".to_string(), serde_json::json!(0.0));
+            interval.insert("psi_full_pct".to_string(), serde_json::json!(0.0));
+            interval.insert("lost_events".to_string(), serde_json::json!(0));
+            interval.insert("queue_lost_events".to_string(), serde_json::json!(0));
+            interval.insert("recorder_cpu_pct".to_string(), serde_json::json!(0.0));
+            interval.insert("recorder_memory_bytes".to_string(), serde_json::json!(0));
+        });
+        let resolved = resolve(&t.0, "latest").unwrap();
+        let text = report_text(&resolved.incident, &resolved.documents, "path");
+        assert_eq!(interval_row(&text, "scheduler p95"), "0 µs");
+        assert_eq!(interval_row(&text, "scheduler samples"), "0");
+        assert_eq!(interval_row(&text, "block I/O p99"), "0 µs");
+        assert_eq!(interval_row(&text, "block I/O samples"), "0");
+        assert_eq!(interval_row(&text, "I/O unmatched"), "0");
+        assert_eq!(interval_row(&text, "retransmissions"), "0");
+        assert_eq!(interval_row(&text, "network RTT p95"), "0 µs");
+        assert_eq!(interval_row(&text, "connect p95"), "0 µs");
+        assert_eq!(interval_row(&text, "connects"), "0 (0 failed)");
+        assert_eq!(interval_row(&text, "memory PSI some"), "0.00%");
+        assert_eq!(interval_row(&text, "memory PSI full"), "0.00%");
+        assert_eq!(interval_row(&text, "lost events"), "0 (0 queued)");
+        assert_eq!(interval_row(&text, "recorder cost"), "0.00% CPU, 0 B");
+    }
+
+    #[test]
+    fn a_manifest_interval_that_is_not_an_object_is_damage_not_a_report() {
+        // A complete bundle writes the triggering interval as one object.
+        // Any other shape is reported as damage, not rendered row by row.
+        let t = Temp::new();
+        let dir = write_bundle(
+            &t.0,
+            "incident-000000001000s",
+            Some(now_minus(60.0)),
+            &[],
+            true,
+        );
+        edit_manifest(&dir, |manifest| {
+            manifest["interval"] = serde_json::json!("truncated");
+        });
+        let scan = scan(&t.0).unwrap();
+        assert!(
+            scan.incidents[0]
+                .damage
+                .iter()
+                .any(|reason| reason.contains("interval is not a JSON object")),
+            "{:?}",
+            scan.incidents[0].damage
+        );
+        let error = resolve(&t.0, "latest").unwrap_err().to_string();
+        assert!(
+            error.contains("damaged") && error.contains("interval is not a JSON object"),
+            "{error}"
+        );
     }
 
     #[test]

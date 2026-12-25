@@ -450,9 +450,49 @@ limit, and `docs/reference.md` documents the floor and the
 `ceil(window / interval)` capacity. Existing 1 s and 100 ms ring behaviour is
 unchanged.
 
+### 14. `incidents show` rendered a missing interval field as zero
+
+**Site:** `fast/src/incidents.rs` (`interval_lines`, `number`,
+`read_manifest`, `resolve`).
+
+`interval_lines` read the interval's counts and percentiles through `number()`,
+which is `Value::as_u64().unwrap_or_default()`, and through
+`unwrap_or_default()` for `recorder_cpu_pct`. A key the interval never carried
+therefore printed as a measured zero: a manifest whose `interval` is `{}` — or
+a truncated interval — reported "scheduler p95 0 µs", "block I/O p99 0 µs",
+"connects 0 (0 failed)" and "recorder cost 0.00% CPU, 0 B", against the
+reader's own rule that a measurement that was not recorded is shown as absent.
+`read_manifest` also stored `manifest["interval"]` whatever its shape, so a
+manifest whose `interval` was a string or an array still read as a complete
+bundle.
+
+**Reproduction:**
+`incidents::tests::audit_a_missing_interval_field_is_absent_not_zero` (a bundle
+whose `interval` is `{}`; asserts every row reads "not measured" and that no
+row's value contains a digit) and
+`incidents::tests::a_manifest_interval_that_is_not_an_object_is_damage_not_a_report`
+(`interval` set to a string; asserts the scan records the damage and `resolve`
+refuses the bundle). Both fail before the change — the first with
+`left: "0 µs", right: "not measured"` — and pass after.
+
+**Fix:** every row of `interval_lines` now goes through optional helpers, as
+`net_rtt_p95_us`, `psi_*` and `retrans` already did: new `optional_count` and
+`optional_pair` helpers, `optional_micros` for the latency rows, and explicit
+"CPU not measured" / "memory not measured" wording for the recorder cost row.
+`number()` is gone. A recorded zero still prints as zero, pinned by
+`incidents::tests::a_recorded_zero_in_an_interval_still_prints_as_zero`, and a
+single missing key leaves its neighbours recorded, pinned by
+`incidents::tests::an_interval_missing_one_field_reads_not_measured_for_that_row_only`.
+`read_manifest` treats an `interval` that is present but not an object as
+damage (`manifest.json: interval is not a JSON object`), and `resolve` counts
+the scan's damage as well as the documents', so `show` and `export` refuse such
+a bundle by name instead of rendering it. The v3 report fields, the embedded
+bundle documents and `docs/reference.md`'s interval description are updated
+accordingly.
+
 ## Not reproduced
 
-### 14. Daemon restore and rotation accounting
+### 15. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -473,7 +513,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 15. TCP ownership attribution
+### 16. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.
