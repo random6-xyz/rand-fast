@@ -29,6 +29,7 @@ use fast_common::{
     TCP_STAT_PENDING_FAILED, TCP_STAT_PENDING_INSERTED, TCP_STAT_RATE_LIMITED,
     TCP_STAT_UNMATCHED_RETRANS, TCP_STAT_UNMATCHED_RTT, TcpEvent, TcpKey, TcpOwner,
     TcpPendingConnect, io_op_from_request_flags, scheduler_state_is_exiting,
+    scheduler_state_is_wait,
 };
 
 // Payload offsets for the supported scheduler tracepoint layouts. The user-space
@@ -222,6 +223,9 @@ fn try_sched_wakeup(ctx: TracePointContext) -> Result<u32, u32> {
 /// from "waiting on a device", which is the split a user acts on, and the
 /// finer classification comes from symbolizing the captured stack. A state
 /// with neither bit set is reported as unknown rather than guessed at.
+///
+/// Only a state `scheduler_state_is_wait` accepted reaches this, so the
+/// no-state values (0 and TASK_REPORT_MAX, 0x100) are never classified here.
 fn offcpu_reason_from_state(prev_state: u64) -> u32 {
     const TASK_INTERRUPTIBLE: u64 = 1;
     const TASK_UNINTERRUPTIBLE: u64 = 2;
@@ -251,9 +255,10 @@ fn try_sched_switch(ctx: TracePointContext) -> Result<u32, u32> {
     // wakeup, because the frame that blocked the thread is only on the stack
     // at this point.
     //
-    // prev_state is 0 when the task was merely preempted, which is not a wait
-    // and must not be recorded: preemption is what the scheduler collector
-    // measures.
+    // A task that was merely preempted is not waiting and must not be
+    // recorded: preemption is what the scheduler collector measures. The
+    // tracepoint reports 0 or TASK_REPORT_MAX (0x100) for such a switch, so
+    // scheduler_state_is_wait accepts only a real blocked state bit.
     if mode & COLLECT_OFFCPU != 0
         && let Ok(prev_pid) = unsafe { ctx.read_at::<u32>(SCHED_SWITCH_PREV_PID_OFFSET) }
         && unsafe { TARGET_TIDS.get(prev_pid) }.is_some()
@@ -265,7 +270,7 @@ fn try_sched_switch(ctx: TracePointContext) -> Result<u32, u32> {
             // It is not a wait, and the marker also covers kernel state encoding.
             let _ = OFFCPU_START.remove(prev_pid);
             let _ = EXITING_TIDS.remove(prev_pid);
-        } else if prev_state != 0 {
+        } else if scheduler_state_is_wait(prev_state) {
             let stack = unsafe {
                 bpf_get_stackid(
                     ctx.as_ptr(),
