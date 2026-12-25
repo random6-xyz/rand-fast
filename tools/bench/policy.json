@@ -3,7 +3,7 @@
   "calibration": {
     "samples": "2 KVM A/B runs, 2 TCG A/B runs, 2 repetitions per mode",
     "noise_pct": 4,
-    "reviewed": "2026-02"
+    "reviewed": "2026-11-05"
   },
   "min_valid_runs": 1,
   "required_modes": [

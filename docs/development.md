@@ -87,31 +87,34 @@ repeated ranking evaluation records where the cause ranked.
 
 ### Real-kernel CI gate
 
-The `qemu-real-kernel` job in `.github/workflows/ci.yml` runs on every pull
-request and main push. The expanded `kernel-matrix` also runs on weekly,
-main-push, and manual events, or on a pull request with the `kernel-matrix`
-label or kernel-sensitive changes. `tools/kernel/changes.py` compares the PR
-head with the merge base and classifies only the paths that can change what a
-kernel does with the program: the eBPF crates, the collectors that read a
-tracepoint or a socket, the build inputs of the embedded object, the harness,
-and the workflow itself. Report formatting, the daemon, incidents, the CLI, and
-the documentation cannot change that surface, so a change there runs the
-always-on 6.12.115 gate only. A PR skips the expanded
-matrix only when classification succeeds and reports no relevant changes and
-the label is absent. Each cell provisions QEMU and kernel build tools, builds
-its kernel from the verified tarball in `tools/kernel/kernels.tsv` with the
-profile's config fragment, restores the release binaries built once by the
-`build` job, boots the guest with `tools/qemu-run.sh`, and audits
-the log with `tools/check-qemu-results.sh`.
+The `qemu-real-kernel` job in `.github/workflows/ci.yml` runs the PSI-enabled
+6.12.115 cell only for a pull request that `tools/kernel/changes.py` classified
+as user-space (`kernel == 'false'`). The expanded `kernel-matrix` runs on
+weekly, main-push, and manual events, and on a pull request with the
+`kernel-matrix` label, kernel-sensitive changes, or a failed classifier; its
+cells are 6.1.191, 6.6.161, and 7.2.15 with PSI and 6.12.115 without PSI.
+`tools/kernel/changes.py` compares the PR head with the merge base and
+classifies only the paths that can change what a kernel does with the program:
+the eBPF crates, the collectors that read a tracepoint or a socket, the build
+inputs of the embedded object, the harness, and the workflow itself. Report
+formatting, the daemon, incidents, the CLI, and the documentation cannot change
+that surface, so a change there runs the single 6.12.115 gate cell only. A PR
+skips the expanded matrix only when classification succeeds, reports no
+relevant changes, and the label is absent. Each cell provisions QEMU and kernel
+build tools, builds its kernel from the verified tarball in
+`tools/kernel/kernels.tsv` with the profile's config fragment, restores the
+release binaries built once by the `build` job, boots the guest with
+`tools/qemu-run.sh`, and audits the log with `tools/check-qemu-results.sh`.
 
 The audit is what makes the job meaningful: a missing BTF/tracefs facility, a
-required verifier check that did not run, an unexpected `SKIP`, a scenario
-failure, the wrong kernel version, or a non-zero guest exit fails the job.
-The only accepted skip is the documented TCP unavailable one. One fresh boot is
-retried only when the first guest panicked under TCG (`guest-attempt1.log` is
-kept); a second failure, or a non-panic failure, fails the job. Each cell always
-uploads the guest logs, `qemu-status.txt`, the kernel config and build record,
-the cell record, and the loader diagnostics, including on failure.
+required verifier check that did not run, any `SKIP` line, a scenario failure,
+the wrong kernel version, or a non-zero guest exit fails the job. No skip is
+accepted; the TCP programs are attached and verified like every other
+collector. One fresh boot is retried only when the first guest panicked under
+TCG (`guest-attempt1.log` is kept); a second failure, or a non-panic failure,
+fails the job. Each cell always uploads the guest logs, `qemu-status.txt`, the
+kernel config and build record, the cell record, and the loader diagnostics,
+including on failure.
 
 The pinned cells are Linux 6.1.191, 6.6.161, 6.12.115 and 7.2.15, plus a
 6.12.115 build with PSI deliberately disabled. The PSI-off cell is the negative
@@ -159,11 +162,13 @@ The report separates two things that must not be confused:
 
 Scoring is changed only when these rates show a reproduced misclassification;
 the raw documents stay in the artifact set so the change can be checked. The
-`sched-contention` scenario is a measurement case: a 32-thread futex convoy is
-the observed fixture, so the smoke matrix proves that scheduler latency was
-measured and that the fixture itself reported contention, while the repeated
-evaluation records where the scheduler cause ranked. The manifest does not
-require that cause to be top-1.
+`sched-contention` scenario is a measurement case: a batch-scheduled periodic
+sleeper (`--period 1ms`) and four CPU-bound contention workers
+(`--contention-workers 4`) share one allowed CPU in the observed process, so
+the smoke matrix proves that scheduler latency was measured and that the
+fixture itself reported contention, while the repeated evaluation records where
+the scheduler cause ranked. The manifest does not require that cause to be
+top-1.
 Enable the evaluation with `RANK_EVAL=1 tools/qemu-run.sh` (the guest repeats
 the matrix once more and gates on the deterministic checks).
 
