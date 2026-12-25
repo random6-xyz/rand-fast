@@ -134,6 +134,36 @@ if "$CHECK" --log "$TMP/nopsi.log" --kernel 6.12.115 --psi yes \
     fail "a PSI-off cell declared as PSI-on was accepted"
 fi
 
+# The kernel version is matched against the whole line, so a prefix of the
+# booted release must fail the audit instead of satisfying it.
+make_good_log "$TMP/prefix.log"
+if "$CHECK" --log "$TMP/prefix.log" --kernel 6.12 --psi yes \
+    --scenarios "$SCENARIO_COUNT" >"$TMP/prefix.out" 2>&1; then
+    fail "a prefix kernel version was accepted"
+elif ! grep -Fq 'missing:kernel=6.12' "$TMP/prefix.out"; then
+    fail "a prefix kernel version failed without naming the kernel"
+    sed 's/^/    /' "$TMP/prefix.out" >&2
+fi
+
+# A missing option value is a usage error (exit 2), not an unbound-parameter
+# crash from the parser.
+for option in --log --kernel --accelerator --psi --scenarios --output; do
+    if option_output=$("$CHECK" "$option" 2>&1); then
+        fail "$option without a value was accepted"
+    else
+        option_status=$?
+        if [ "$option_status" -ne 2 ]; then
+            fail "$option without a value exited $option_status, expected 2"
+        elif ! printf '%s\n' "$option_output" | grep -Fq "check-qemu-results: $option requires a value"; then
+            fail "$option without a value did not name the option"
+        elif ! printf '%s\n' "$option_output" | grep -Fq 'Usage: tools/check-qemu-results.sh'; then
+            fail "$option without a value did not print the usage message"
+        elif printf '%s\n' "$option_output" | grep -Fq 'parameter not set'; then
+            fail "$option without a value leaked a shell diagnostic"
+        fi
+    fi
+done
+
 # The cell record is written on both outcomes so a failed job still has one.
 if [ ! -s "$TMP/rc.json" ]; then
     fail "a failing run did not write a cell record"
@@ -168,4 +198,4 @@ if [ "$FAILURES" -ne 0 ]; then
     echo "test-qemu-ci: $FAILURES case(s) failed" >&2
     exit 1
 fi
-echo "test-qemu-ci: pass, rc, skip, missing-verifier, kernel, scenario, accelerator, boot, BTF, tracefs, PSI and CRLF cases passed"
+echo "test-qemu-ci: pass, rc, skip, missing-verifier, kernel, prefix-kernel, missing-option-value, scenario, accelerator, boot, BTF, tracefs, PSI and CRLF cases passed"

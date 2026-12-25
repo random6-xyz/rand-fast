@@ -11,6 +11,10 @@
 #        [--output <cell.json>]
 set -u
 
+usage() {
+    awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
+}
+
 log=""
 kernel=""
 accelerator=""
@@ -18,16 +22,27 @@ psi=""
 scenarios=""
 output=""
 
-while [ $# -gt 0 ]; do
+while [ "$#" -gt 0 ]; do
     case "$1" in
-        --log) log=$2; shift 2 ;;
-        --kernel) kernel=$2; shift 2 ;;
-        --accelerator) accelerator=$2; shift 2 ;;
-        --psi) psi=$2; shift 2 ;;
-        --scenarios) scenarios=$2; shift 2 ;;
-        --output) output=$2; shift 2 ;;
+        --log|--kernel|--accelerator|--psi|--scenarios|--output)
+            option=$1
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "check-qemu-results: $option requires a value" >&2
+                usage >&2
+                exit 2
+            fi
+            case "$option" in
+                --log) log=$2 ;;
+                --kernel) kernel=$2 ;;
+                --accelerator) accelerator=$2 ;;
+                --psi) psi=$2 ;;
+                --scenarios) scenarios=$2 ;;
+                --output) output=$2 ;;
+            esac
+            shift 2
+            ;;
         -h|--help)
-            sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+            usage
             exit 0
             ;;
         *)
@@ -61,6 +76,15 @@ require() {
     grep -Fq -- "$1" "$log" || problems="$problems missing:$2"
 }
 
+# The kernel release must match the whole line: a substring match accepted a
+# prefix of the booted version ("6.12" for a 6.12.115 guest). CR is stripped
+# first because the serial console can emit CRLF.
+require_line() {
+    if ! tr -d '\r' <"$log" | grep -Fxq -- "$1"; then
+        problems="$problems missing:$2"
+    fi
+}
+
 forbid() {
     if grep -Eq -- "$1" "$log"; then
         problems="$problems unexpected:$2"
@@ -70,7 +94,7 @@ forbid() {
 # The run has to have started and finished, not merely produced output.
 require "=== smoke run finished with rc=0 ===" "rc=0"
 require "smoke matrix: all cases passed" "matrix-pass"
-require "guest: kernel $kernel" "kernel=$kernel"
+require_line "guest: kernel $kernel" "kernel=$kernel"
 require "guest: BTF present" "btf"
 require "guest: tracefs mounted" "tracefs"
 require "sched verifier: pass" "sched-verifier"
