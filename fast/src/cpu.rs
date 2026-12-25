@@ -45,6 +45,22 @@ pub struct CpuUsage {
     stime: u64,
 }
 
+/// The aggregate CPU time in `/proc/stat`, kept with the number of CPUs it
+/// covers so the one-CPU denominator is computed from the delta rather than
+/// from two separately rounded snapshots.
+#[derive(Debug, Default, Clone, Copy)]
+struct SystemTicks {
+    total: u64,
+    cpus: u64,
+}
+
+impl SystemTicks {
+    /// This snapshot minus `earlier`, in ticks of one CPU.
+    fn per_cpu_delta(self, earlier: Self) -> f64 {
+        self.total.saturating_sub(earlier.total) as f64 / self.cpus.max(1) as f64
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct CpuStats {
     total: usize,
@@ -53,8 +69,8 @@ pub struct CpuStats {
     lost: u64,
     start_usage: Option<CpuUsage>,
     end_usage: Option<CpuUsage>,
-    start_system: Option<u64>,
-    end_system: Option<u64>,
+    start_system: Option<SystemTicks>,
+    end_system: Option<SystemTicks>,
 }
 
 impl CpuStats {
@@ -79,18 +95,22 @@ impl CpuStats {
         v
     }
 
+    /// On-CPU usage as a percentage of one CPU.
+    ///
+    /// The denominator is one CPU's worth of ticks over the same window, so a
+    /// process burning a whole core reports 100% on any CPU count and a
+    /// multithreaded process using two cores reports 200%.
     pub fn cpu_percent(&self) -> Option<f64> {
         let start = self.start_usage.as_ref()?;
         let end = self.end_usage.as_ref()?;
         let sys_start = self.start_system?;
         let sys_end = self.end_system?;
         let proc_delta = (end.utime + end.stime).saturating_sub(start.utime + start.stime);
-        let sys_delta = sys_end.saturating_sub(sys_start);
-        if sys_delta == 0 {
+        let sys_delta = sys_end.per_cpu_delta(sys_start);
+        if sys_delta == 0.0 {
             return None;
         }
-        // ticks to percent: proc / sys * 100, scaled by num_cpus approximation via sys total
-        Some((proc_delta as f64 / sys_delta as f64) * 100.0)
+        Some((proc_delta as f64 / sys_delta) * 100.0)
     }
 
     /// Reads the end-of-window CPU counters.
@@ -165,18 +185,45 @@ fn read_proc_cpu_usage(pid: u32) -> Result<CpuUsage> {
     Ok(CpuUsage { utime, stime })
 }
 
-fn read_system_ticks() -> Result<u64> {
+/// Reads `/proc/stat`: the aggregate CPU time and the number of CPUs it sums.
+fn read_system_ticks() -> Result<SystemTicks> {
     let content = fs::read_to_string("/proc/stat").context("read /proc/stat")?;
-    let line = content.lines().next().context("empty /proc/stat")?;
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    // cpu  user nice system idle iowait irq softirq steal guest
-    let mut total = 0u64;
-    for p in &parts[1..] {
-        if let Ok(v) = p.parse::<u64>() {
-            total = total.saturating_add(v);
+    parse_system_ticks(&content)
+}
+
+/// Parses a `/proc/stat` snapshot into the aggregate `cpu ` total and the
+/// count of per-CPU lines (`cpu0`, `cpu1`, ...).
+///
+/// The aggregate line sums every online CPU, so it is a share of the whole
+/// machine; dividing its delta by the CPU count makes it one CPU's worth of
+/// time, which is what every consumer of the usage percentage documents.
+fn parse_system_ticks(content: &str) -> Result<SystemTicks> {
+    let mut aggregate = None;
+    let mut cpus = 0u64;
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(label) = parts.next() else {
+            continue;
+        };
+        if label == "cpu" {
+            // cpu  user nice system idle iowait irq softirq steal guest
+            aggregate = Some(
+                parts
+                    .filter_map(|p| p.parse::<u64>().ok())
+                    .fold(0u64, u64::saturating_add),
+            );
+        } else if let Some(rest) = label.strip_prefix("cpu")
+            && !rest.is_empty()
+            && rest.chars().all(|c| c.is_ascii_digit())
+        {
+            cpus += 1;
         }
     }
-    Ok(total)
+    let total = aggregate.context("empty /proc/stat")?;
+    if cpus == 0 {
+        bail!("no per-CPU lines in /proc/stat");
+    }
+    Ok(SystemTicks { total, cpus })
 }
 
 /// Detaches the on-CPU sampler.
@@ -380,11 +427,15 @@ fn print_cpu_report(
     println!("Samples: {}", stats.total);
     println!("Lost: {}", stats.lost);
     if let Some(p) = stats.cpu_percent() {
+        let ticks = match (stats.start_system, stats.end_system) {
+            (Some(start), Some(end)) => end.per_cpu_delta(start),
+            _ => 0.0,
+        };
         println!(
-            "CPU usage: {:.1}% (over {:.1}s wall, {} ticks total)",
+            "CPU usage: {:.1}% of one CPU (over {:.1}s wall, {:.0} ticks per CPU)",
             p,
             duration.as_secs_f64(),
-            stats.end_system.unwrap_or(0) - stats.start_system.unwrap_or(0)
+            ticks
         );
     } else {
         println!("CPU usage: unavailable (could not read /proc)");
@@ -458,6 +509,8 @@ mod tests {
 
     #[test]
     fn cpu_percent_calc() {
+        // 100 ticks of process CPU over one CPU's 100 ticks in the window is a
+        // full core, which is what the percentage is documented to mean.
         let stats = CpuStats {
             start_usage: Some(CpuUsage {
                 utime: 100,
@@ -467,11 +520,114 @@ mod tests {
                 utime: 200,
                 stime: 0,
             }),
-            start_system: Some(1000),
-            end_system: Some(2000),
+            start_system: Some(SystemTicks {
+                total: 1_000,
+                cpus: 1,
+            }),
+            end_system: Some(SystemTicks {
+                total: 1_100,
+                cpus: 1,
+            }),
             ..CpuStats::default()
         };
         let p = stats.cpu_percent().unwrap();
-        assert!((p - 10.0).abs() < 0.1);
+        assert!((p - 100.0).abs() < 0.1);
+    }
+
+    /// A synthetic /proc/stat snapshot where each of `cpus` CPUs has accounted
+    /// `ticks_per_cpu` ticks since boot.
+    fn proc_stat(cpus: u64, ticks_per_cpu: u64) -> String {
+        let aggregate = ticks_per_cpu * cpus;
+        let mut text = format!("cpu  {aggregate} 0 0 0 0 0 0 0 0 0\n");
+        for cpu in 0..cpus {
+            text.push_str(&format!("cpu{cpu} {ticks_per_cpu} 0 0 0 0 0 0 0 0 0\n"));
+        }
+        // Real /proc/stat carries non-CPU lines after the per-CPU ones.
+        text.push_str("intr 123 456\nctxt 789\n");
+        text
+    }
+
+    #[test]
+    fn audit_cpu_usage_is_a_percentage_of_one_cpu() {
+        // One full core for one second at hz = 100: the process gains 100
+        // ticks and the aggregate /proc/stat line gains hz * ncpu. The result
+        // must be 100% of one CPU whatever the CPU count.
+        const HZ: u64 = 100;
+        for cpus in [1u64, 2, 12] {
+            let start = parse_system_ticks(&proc_stat(cpus, 1_000)).unwrap();
+            let end = parse_system_ticks(&proc_stat(cpus, 1_000 + HZ)).unwrap();
+            assert_eq!(end.total - start.total, HZ * cpus);
+            assert_eq!(end.per_cpu_delta(start), HZ as f64);
+            let stats = CpuStats {
+                start_usage: Some(CpuUsage {
+                    utime: 500,
+                    stime: 0,
+                }),
+                end_usage: Some(CpuUsage {
+                    utime: 500 + HZ,
+                    stime: 0,
+                }),
+                start_system: Some(start),
+                end_system: Some(end),
+                ..CpuStats::default()
+            };
+            assert_eq!(
+                stats.cpu_percent(),
+                Some(100.0),
+                "one full core on a {cpus}-CPU host"
+            );
+        }
+    }
+
+    #[test]
+    fn two_cores_report_two_hundred_percent() {
+        // Two solid threads on a multi-CPU host burn two CPUs' worth of ticks
+        // in the same window, which is 200% on the one-CPU scale.
+        const HZ: u64 = 100;
+        let cpus = 8;
+        // Over one second every CPU accounts HZ more ticks, so the aggregate
+        // line grows by HZ * cpus and one CPU's worth is HZ.
+        let start = parse_system_ticks(&proc_stat(cpus, 1_000)).unwrap();
+        let end = parse_system_ticks(&proc_stat(cpus, 1_000 + HZ)).unwrap();
+        let stats = CpuStats {
+            start_usage: Some(CpuUsage { utime: 0, stime: 0 }),
+            end_usage: Some(CpuUsage {
+                utime: HZ,
+                stime: HZ,
+            }),
+            start_system: Some(start),
+            end_system: Some(end),
+            ..CpuStats::default()
+        };
+        assert_eq!(stats.cpu_percent(), Some(200.0));
+    }
+
+    #[test]
+    fn unreadable_proc_stat_leaves_usage_absent_not_zero() {
+        // Process accounting was readable at both ends, but /proc/stat was
+        // not (collection stores None for an unreadable snapshot). That is an
+        // unknown usage percentage, not 0%.
+        let stats = CpuStats {
+            start_usage: Some(CpuUsage {
+                utime: 100,
+                stime: 0,
+            }),
+            end_usage: Some(CpuUsage {
+                utime: 200,
+                stime: 0,
+            }),
+            start_system: None,
+            end_system: Some(SystemTicks {
+                total: 2_000,
+                cpus: 2,
+            }),
+            ..CpuStats::default()
+        };
+        assert_eq!(stats.cpu_percent(), None);
+        let json = crate::json_payloads::cpu_json(&stats);
+        assert!(json.usage_pct.is_none());
+        assert!(parse_system_ticks("").is_err());
+        assert!(parse_system_ticks("cpu 100 0 0\n").is_err());
+        assert!(parse_system_ticks("intr 1\n").is_err());
     }
 }

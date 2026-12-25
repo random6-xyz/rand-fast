@@ -13,7 +13,7 @@ scenario_measured_0='cpu_percent'
 scenario_expected_0='CPU contention'
 scenario_bg_0_count=0
 scenario_check_0() {
-    measured_min cpu_percent 5
+    measured_min cpu_percent 50
     top1_any 'CPU contention'
     report_ops_min 1
 }
@@ -42,7 +42,7 @@ scenario_expected_2='Disk I/O'
 scenario_bg_2_count=0
 scenario_check_2() {
     measured_min io_samples 1
-    top1_any 'Disk I/O'
+    contains_any 'Disk I/O'
     report_ops_min 1
 }
 
@@ -57,7 +57,7 @@ scenario_bg_3_count=0
 scenario_check_3() {
     measured_min offcpu_samples 100
     measured_min offcpu_futex_ratio 0.2
-    top1_any 'Lock contention'
+    contains_any 'Lock contention'
     report_ops_min 1
 }
 

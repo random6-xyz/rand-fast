@@ -267,6 +267,11 @@ use per-second units (`_per_s`), and byte counts use bytes (`_bytes`). Within a
 schema version, fields may be added but never removed, retyped, or repurposed;
 that is why a consumer can ignore fields it does not recognise.
 
+`cpu` reports `usage_pct` as a percentage of one CPU, the same scale as
+the recorder's `cpu_percent`: a process pegging one core is 100% and a
+multithreaded process can exceed 100. It is omitted when `/proc` cannot be
+read, never zero.
+
 Unavailable measurements in v2 can be `null`; do not interpret `null` as zero:
 
 - `net` reports `tcp_available` as whether ownership was established, not
