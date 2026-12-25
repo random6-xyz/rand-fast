@@ -752,9 +752,70 @@ unchanged. The strict guest expectations PR #139 relaxed are restored:
 `block-io` and `lock-contention` scenarios again declare `top1`
 (`tools/scenarios.sh` regenerated).
 
+### 21. The systemd unit dropped the capability that reads another user's descriptors, and ran a binary nothing installed
+
+**Site:** `contrib/systemd/rand-fast@.service` (`CapabilityBoundingSet=`,
+`ExecStart=`), `docs/operations.md` (`Under systemd`), `README.md` (`Install a
+release`), `tools/package-release.sh`.
+
+Two defects in one unit file, neither observable on the audit host, which has
+no root and no systemd; both follow from the unit text, the capability rules
+and the documented install steps.
+
+`CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE` is
+an allowlist, not an addition (`systemd.exec(5)`): root inside the unit holds
+those four and nothing else, so `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` are
+gone. Listing `/proc/<pid>/fd` passes procfs's ptrace check
+(`ptrace_may_access`), which a uid 0 process whose bounding set drops
+`CAP_SYS_PTRACE` fails exactly as any other user would;
+`tcp_ownership::read_socket_inodes` (`fast/src/tcp_ownership.rs:199-217`)
+therefore returned `cannot list /proc/<pid>/fd: Permission denied`,
+`read_inventory` became unavailable, no connection was attributed, and
+`daemon::unavailable_trigger_warning` (`fast/src/daemon.rs:1046-1056`) warned
+at startup that `--trigger-retrans ... cannot fire`. Supervising a non-root
+service is the normal case for this unit, so the shipped set broke the
+behaviour `docs/operations.md` promises ("leaves every trigger at its default,
+so a burst of attributed retransmissions writes an incident") and the
+README's read-access requirement.
+
+`ExecStart=/usr/local/bin/fast` named a path nothing installs: the release
+archive extracts a bare `fast` into `rand-fast-<version>/` and a source build
+leaves `target/release/fast`. Following the systemd section literally left the
+unit pointing at a missing binary, so it died with status 203/EXEC.
+
+**Reproduction:** `tools/test-systemd-unit.sh` (new host check, step 15 of
+`tools/verify.sh`). It reads the binary out of `ExecStart=`, requires an
+install command in `docs/operations.md` and `README.md` that installs `fast`
+there with mode 0755, requires `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` in
+the bounding set, forbids the capabilities the recorder never uses, and
+requires every granted capability to be explained in the unit's comments and
+in the operations guide together with the outcome of a refused read. On the
+pre-fix tree it fails with `CapabilityBoundingSet is missing CAP_SYS_PTRACE`,
+`... CAP_DAC_READ_SEARCH` and `the unit does not explain CAP_BPF in a comment`;
+it passes after the change.
+
+**Fix:** the bounding set becomes
+`CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH`,
+with a comment in the unit naming what each one is for: the first two load the
+eBPF object and open perf events on kernel 5.8+, `CAP_SYS_ADMIN` does the
+same on older kernels, `CAP_SYS_RESOURCE` raises `RLIMIT_MEMLOCK` (which aya
+asks for), and the last two are what reading another user's `/proc` tables
+needs. Nothing else is added. `ExecStart` keeps `/usr/local/bin/fast`, the
+canonical location for a locally installed binary that the read commands in
+both documents already assume, and the documented procedure now installs it
+there: `sudo install -D -m 0755 fast /usr/local/bin/fast` in
+`docs/operations.md` and `README.md`. `tools/package-release.sh` ships
+`rand-fast@.service` next to the binary so the archive's install step works
+too. `docs/operations.md` gains a table of the six capabilities and their
+reasons, states that listing another user's descriptors needs
+`CAP_SYS_PTRACE`, states what happens when a read is refused (TCP reported
+unavailable with the reason, no attribution, no retransmission count, the
+startup warning naming `--trigger-retrans`, the other collectors unaffected)
+and two troubleshooting entries for the refusal and for 203/EXEC.
+
 ## Not reproduced
 
-### 21. Daemon restore and rotation accounting
+### 22. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -775,7 +836,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 22. TCP ownership attribution
+### 23. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.

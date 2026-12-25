@@ -16,6 +16,7 @@
 #  12. test-kernel-build.sh   the kernel pin table and build failure paths
 #  13. test-kernel-changes.py  kernel CI catches relevant changes and diff failures
 #  14. check-license-metadata.sh every workspace package declares both licenses
+#  15. test-systemd-unit.sh     the unit's capabilities, install path and docs agree
 #
 # The eBPF verifier needs a real kernel; tools/qemu-smoke.sh runs that inside
 # the QEMU guest and is a separate, manual step.
@@ -53,6 +54,7 @@ step 'benchmark gate' tools/test-bench-check.sh
 step 'kernel build contract' tools/test-kernel-build.sh
 step 'kernel change classification' python3 tools/test-kernel-changes.py
 step 'license metadata' tools/check-license-metadata.sh
+step 'systemd unit and install procedure' tools/test-systemd-unit.sh
 
 printf '\n'
 if [ "$failures" -ne 0 ]; then
