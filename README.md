@@ -13,9 +13,12 @@ A flight recorder can also retain recent intervals when a trigger fires.
 - Permission to load eBPF and open perf events: root, or `CAP_BPF` and
   `CAP_PERFMON` on kernel 5.8+, or `CAP_SYS_ADMIN` on older kernels.
 - Read access to `/proc/<pid>/fd` and `/proc/<pid>/net/tcp{,6}` for the
-  observed process, which is how TCP socket ownership is evidenced. Root, or
-  the same user as the target, has it; without it TCP is reported as
-  unavailable with a reason and the other collectors still run.
+  observed process, which is how TCP socket ownership is evidenced. Root, the
+  same user as the target, or a process holding `CAP_SYS_PTRACE` has it: the
+  descriptor listing passes procfs's ptrace check, so a recorder confined by a
+  capability bounding set needs that capability to read another user's
+  process. Without it TCP is reported as unavailable with a reason and the
+  other collectors still run.
 - Recognized scheduler, block-request, and TCP tracepoint layouts. Unrecognized
   layouts are rejected at startup. The CI matrix pins Linux 6.1.191, 6.6.161,
   6.12.115 and 7.2.15, plus a PSI-off 6.12.115 cell; layout fixtures also cover
@@ -45,6 +48,14 @@ curl --fail --location --remote-name "${BASE_URL}/SHA256SUMS"
 sha256sum --check SHA256SUMS
 tar -xzf "$ARCHIVE"
 cd "rand-fast-${VERSION}"
+```
+
+The archive unpacks the `fast` executable and a copy of the systemd unit.
+Neither the archive nor a build from source puts the binary on the search
+path, so install it where the unit and the commands below expect it:
+
+```bash
+sudo install -D -m 0755 fast /usr/local/bin/fast
 ```
 
 ## Start diagnosing
