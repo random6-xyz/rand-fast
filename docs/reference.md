@@ -396,6 +396,12 @@ all fields are numeric.
   approximate recorder percentiles can affect interpretation.
 - Collection has overhead. On the QEMU fixtures, the recorded daemon peak was
   around 4–7% of one CPU; the cost depends on the workload and host.
+- Off-CPU waits are recorded from the `sched_switch` tracepoint only when the
+  switched-out task's `prev_state` carries a real task state bit. `0` and
+  `TASK_REPORT_MAX` (`0x100`, which `__trace_sched_switch_state` reports
+  when the task was preempted rather than blocked) describe a task that was
+  still runnable, and the exit states (`EXIT_DEAD` / `EXIT_ZOMBIE`) describe
+  one that is exiting; none of them is recorded as a wait.
 
 ### Tested kernels and support policy
 

@@ -666,9 +666,50 @@ still saturates at zero. `fast diagnose` does not read `/proc/<pid>/io`, so
 `fast io` was the only caller. `docs/reference.md` now states that the two
 fields can be `null` and why.
 
+### 19. A preempted thread was recorded as an off-CPU wait
+
+**Site:** `fast-ebpf/src/main.rs` (`try_sched_switch`), `fast-common/src/lib.rs`
+(`SCHED_NO_STATE`, `scheduler_state_is_wait`), `docs/reference.md`.
+
+`try_sched_switch` guarded the off-CPU record with `else if prev_state != 0`,
+and its comment claimed `prev_state` is 0 when the task was merely preempted.
+On every supported kernel the `sched_switch` payload's `prev_state` comes from
+`__trace_sched_switch_state`, which returns `TASK_REPORT_MAX` (`0x100`, i.e.
+`(TASK_REPORT + 1) << 1`) for a preemption (`include/trace/events/sched.h`,
+`include/linux/sched.h`). `0x100` is neither 0 nor an exit state
+(`scheduler_state_is_exiting(0x100)` is false), so a preempted target thread
+took the wait branch: a `bpf_get_stackid` capture and an `OFFCPU_START` entry
+with `reason = OFFCPU_REASON_UNKNOWN` were written for a task that was only
+preempted. If that thread was then woken while still runnable
+(`ttwu_runnable` → `trace_sched_wakeup`), `try_sched_wakeup` turned the stale
+entry into an `OffCpuEvent` whose `wait_ns` is the time since preemption and
+whose reason is `unknown`, which `fast off-cpu` counted in its wait totals and
+percentiles. Each preemption also wrote into the shared non-LRU
+`STACK_TRACES` map.
+
+**Reproduction:** the guard lives in the BPF program (`fast-ebpf` has
+`test = false` and the branch needs a real scheduler), so the rule it encodes
+moved into `fast-common`. `scheduler_no_state_is_not_classified_as_an_off_cpu_wait`
+asserts that 0 and `0x100` are not waits — the old `prev_state != 0` guard
+accepted `0x100`, so a test of the old guard fails on it — while
+`scheduler_blocked_state_is_classified_as_an_off_cpu_wait` and
+`scheduler_exit_state_is_not_classified_as_a_wait` pin that real blocked
+states still count and exit states do not. The eBPF side is pinned by the
+QEMU guest gate.
+
+**Fix:** `fast-common` gains `SCHED_NO_STATE` (0x100, the value
+`__trace_sched_switch_state` reports for a preemption) and
+`scheduler_state_is_wait(state)`, which masks the no-state value off
+(`state & (SCHED_NO_STATE - 1) != 0`) and rejects the exit states, so both 0
+and 0x100 are skipped. `try_sched_switch` calls it in place of
+`prev_state != 0` and its comment now says what the tracepoint actually
+reports. `offcpu_reason_from_state` and the scheduler-latency program in the
+same file do not read `prev_state` and are unchanged.
+`docs/reference.md` states which `prev_state` values count as a wait.
+
 ## Not reproduced
 
-### 19. Daemon restore and rotation accounting
+### 20. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -689,7 +730,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 20. TCP ownership attribution
+### 21. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.

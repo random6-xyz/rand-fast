@@ -133,9 +133,28 @@ pub const IO_OP_UNMATCHED: u32 = 3;
 /// The tracepoint reports EXIT_DEAD/EXIT_ZOMBIE rather than TASK_DEAD itself.
 pub const SCHED_EXIT_STATE_MASK: u64 = 0x10 | 0x20;
 
+/// The "no state" value sched_switch reports when the task was only preempted.
+///
+/// `__trace_sched_switch_state` returns `TASK_REPORT_MAX` rather than 0 when
+/// the switch was a preemption (`include/trace/events/sched.h`), and
+/// `TASK_REPORT_MAX = (TASK_REPORT + 1) << 1` is 0x100
+/// (`include/linux/sched.h`). A task switched out this way is still runnable.
+pub const SCHED_NO_STATE: u64 = 0x100;
+
 /// Whether sched_switch reports an exiting task rather than a wait.
 pub fn scheduler_state_is_exiting(state: u64) -> bool {
     state & SCHED_EXIT_STATE_MASK != 0
+}
+
+/// Whether sched_switch's `prev_state` describes a task that actually blocked.
+///
+/// Only a real task state bit counts as an off-CPU wait. `0` and
+/// `SCHED_NO_STATE` (0x100, reported for a preemption) both describe a task
+/// that was still runnable when it switched out, and an exit state is a task
+/// that is going away (`scheduler_state_is_exiting`); neither is a wait.
+pub fn scheduler_state_is_wait(state: u64) -> bool {
+    let state = state & (SCHED_NO_STATE - 1);
+    state != 0 && !scheduler_state_is_exiting(state)
 }
 
 /// Maps the low REQ_OP bits of request flags to rand-fast's operation codes.
@@ -583,6 +602,35 @@ mod tests {
         assert!(scheduler_state_is_exiting(0x10));
         assert!(scheduler_state_is_exiting(0x20));
         assert!(scheduler_state_is_exiting(0x10 | 1));
+    }
+
+    #[test]
+    fn scheduler_no_state_is_not_classified_as_an_off_cpu_wait() {
+        assert_eq!(SCHED_NO_STATE, 0x100);
+        assert!(!scheduler_state_is_wait(0));
+        assert!(!scheduler_state_is_wait(SCHED_NO_STATE));
+    }
+
+    #[test]
+    fn scheduler_blocked_state_is_classified_as_an_off_cpu_wait() {
+        // TASK_INTERRUPTIBLE, TASK_UNINTERRUPTIBLE, __TASK_STOPPED,
+        // __TASK_TRACED and TASK_PARKED are real state bits.
+        for state in [1u64, 2, 4, 8, 0x40] {
+            assert!(scheduler_state_is_wait(state), "state {state:#x}");
+        }
+        assert!(scheduler_state_is_wait(1 | 2));
+        assert!(scheduler_state_is_wait(1 | 0x4));
+        // The preemption marker is masked off, so a real state bit still counts.
+        assert!(scheduler_state_is_wait(SCHED_NO_STATE | 2));
+        // A state bit outside the reported mask alone is not a wait.
+        assert!(!scheduler_state_is_wait(0x200));
+    }
+
+    #[test]
+    fn scheduler_exit_state_is_not_classified_as_a_wait() {
+        for state in [0x10u64, 0x20, 0x10 | 0x20, 0x10 | 1] {
+            assert!(!scheduler_state_is_wait(state), "state {state:#x}");
+        }
     }
 
     #[test]
