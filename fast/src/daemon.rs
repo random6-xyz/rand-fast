@@ -809,8 +809,16 @@ pub struct Ring {
 
 impl Ring {
     /// Builds a ring covering `window` at `interval` resolution.
+    ///
+    /// The capacity is sized from the exact interval so it covers the window
+    /// the report claims. The CLI refuses intervals below 1 ms, which keeps
+    /// the allocation bounded.
     pub fn new(window: Duration, interval: Duration) -> Self {
-        let per_second = 1.0 / interval.as_secs_f64().max(0.001);
+        assert!(
+            !interval.is_zero(),
+            "ring interval must be greater than zero"
+        );
+        let per_second = 1.0 / interval.as_secs_f64();
         let max_entries = ((window.as_secs_f64() * per_second).ceil() as usize).max(1);
         Self {
             entries: VecDeque::with_capacity(max_entries),
@@ -4145,5 +4153,63 @@ mod first_interval_tests {
         );
         assert!(document["intervals_detail"][1]["cpu_percent"].is_null());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Regression tests for issue #128: the recorder ring must cover the window
+/// its report claims for every interval the CLI accepts.
+#[cfg(test)]
+mod ring_window_tests {
+    use super::*;
+
+    #[test]
+    fn ring_covers_its_window_for_a_sub_millisecond_interval() {
+        // A 100us interval over a 1s window is 10000 intervals. Clamping the
+        // interval to 1ms for sizing built a 1000-entry ring instead.
+        let ring = Ring::new(Duration::from_secs(1), Duration::from_micros(100));
+        assert_eq!(ring.max_entries(), 10_000);
+        assert_eq!(ring.window(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn reported_window_matches_what_the_ring_holds() {
+        let ring = Ring::new(Duration::from_secs(1), Duration::from_micros(100));
+        let report = serde_json::to_value(crate::json_payloads::daemon_json(
+            &ring,
+            0.0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Duration::ZERO,
+            0,
+            false,
+            "/tmp/incidents",
+        ))
+        .unwrap();
+        assert_eq!(
+            report["window_s"],
+            serde_json::json!(ring.window().as_secs_f64())
+        );
+        assert_eq!(
+            report["ring_entries"],
+            serde_json::json!(ring.max_entries())
+        );
+        assert_eq!(ring.max_entries(), 10_000);
+        assert_eq!(
+            Duration::from_micros(100) * 10_000u32,
+            ring.window(),
+            "the ring must hold enough intervals to cover the reported window"
+        );
+    }
+
+    #[test]
+    fn ring_sizes_exactly_for_the_accepted_one_millisecond_floor() {
+        let ring = Ring::new(Duration::from_secs(60), Duration::from_millis(1));
+        assert_eq!(ring.max_entries(), 60_000);
+        assert_eq!(ring.window(), Duration::from_secs(60));
     }
 }

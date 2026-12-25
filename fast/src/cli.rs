@@ -242,6 +242,18 @@ fn parse_daemon_duration(value: &str) -> Result<Duration, String> {
     humantime::parse_duration(value).map_err(|error| format!("invalid duration `{value}`: {error}"))
 }
 
+/// A recorder interval: the ring holds `ceil(window / interval)` entries, so
+/// an interval below 1 ms would size a ring far past the memory budget.
+fn parse_recorder_interval(value: &str) -> Result<Duration, String> {
+    let interval = parse_duration(value)?;
+    if interval < Duration::from_millis(1) {
+        return Err(format!(
+            "interval `{value}` is shorter than 1ms; the recorder ring is sized from the interval and requires at least 1ms"
+        ));
+    }
+    Ok(interval)
+}
+
 /// Is this value the word that turns a trigger off?
 fn is_off(value: &str) -> bool {
     value.eq_ignore_ascii_case("off")
@@ -513,7 +525,7 @@ pub struct DaemonArgs {
     /// Shorter intervals catch a shorter regression and cost proportionally more
     /// of the overhead budget, so this and the window are the two knobs that
     /// decide what the recorder is able to see.
-    #[arg(long, default_value = "1s", value_parser = parse_duration)]
+    #[arg(long, default_value = "1s", value_parser = parse_recorder_interval)]
     pub interval: Duration,
 
     /// How much history the rolling window keeps.
@@ -744,6 +756,29 @@ mod tests {
                 "soon",
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn daemon_interval_has_a_one_millisecond_floor() {
+        let cli =
+            Cli::try_parse_from(["fast", "daemon", "--pid", "123", "--interval", "1ms"]).unwrap();
+        let Command::Daemon(args) = cli.command else {
+            panic!("expected daemon command");
+        };
+        assert_eq!(args.interval, Duration::from_millis(1));
+
+        let error = Cli::try_parse_from(["fast", "daemon", "--pid", "123", "--interval", "100us"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--interval"), "{error}");
+        assert!(error.contains("1ms"), "{error}");
+
+        assert!(parse_recorder_interval("0s").is_err());
+        assert!(parse_recorder_interval("999us").is_err());
+        assert_eq!(
+            parse_recorder_interval("1ms").unwrap(),
+            Duration::from_millis(1)
         );
     }
 

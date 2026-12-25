@@ -62,8 +62,11 @@ disagree about the same process.
 ## Flight recorder
 
 The daemon records an interval every `--interval` (default `1s`) and retains a
-rolling `--window` (default `60s`). It writes an incident when any enabled
-trigger fires:
+rolling `--window` (default `60s`). The ring holds `ceil(window / interval)`
+entries, so its capacity covers the window the report and manifest claim.
+`--interval` must be at least `1ms`; shorter intervals are refused with an
+error because they would size a ring beyond the recorder's memory budget. It
+writes an incident when any enabled trigger fires:
 
 | Option | Default | Meaning |
 | --- | --- | --- |

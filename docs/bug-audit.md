@@ -418,9 +418,41 @@ values are unchanged, though the reader's single-line serialization does not
 preserve the documents' original indentation. `tools/qemu-smoke.sh` greps the
 compact form. Field names and meanings are unchanged.
 
+### 13. The recorder ring covered less than its window for a sub-millisecond interval
+
+**Site:** `fast/src/daemon.rs` (`Ring::new`), `fast/src/cli.rs`
+(`DaemonArgs::interval`, `parse_recorder_interval`), `docs/reference.md`.
+
+`Ring::new` sized the recorder's ring from `--interval` but clamped the
+interval to one millisecond for that calculation
+(`1.0 / interval.as_secs_f64().max(0.001)`). The parser accepted any positive
+duration, so `--window 1s --interval 100us` built a 1000-entry ring covering
+100 ms while the text report, the JSON report's `window_s`, and the manifest's
+`ring_window_s` all claimed a 1 s window. The ring silently held less history
+than it claimed.
+
+**Reproduction:**
+`daemon::ring_window_tests::ring_covers_its_window_for_a_sub_millisecond_interval`
+builds a ring for a 1 s window at a 100 us interval and expects 10000 entries
+(fails with 1000 before the clamp is removed), and
+`cli::tests::daemon_interval_has_a_one_millisecond_floor` checks that
+`--interval 100us` is refused with the 1 ms floor named in the error.
+`daemon::ring_window_tests::reported_window_matches_what_the_ring_holds`
+asserts the report's `window_s` and `ring_entries` agree with the ring and
+that the capacity covers the window.
+
+**Fix:** `Ring::new` sizes from the exact interval (with an assertion that the
+interval is positive), so its capacity always covers the window it reports.
+Removing the clamp alone would let a tiny interval request an unbounded
+allocation, so `--interval` is parsed with a 1 ms floor:
+`parse_recorder_interval` refuses shorter values with an error naming the
+limit, and `docs/reference.md` documents the floor and the
+`ceil(window / interval)` capacity. Existing 1 s and 100 ms ring behaviour is
+unchanged.
+
 ## Not reproduced
 
-### 13. Daemon restore and rotation accounting
+### 14. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -441,7 +473,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 14. TCP ownership attribution
+### 15. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.
