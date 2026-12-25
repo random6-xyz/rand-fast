@@ -414,10 +414,16 @@ pub struct IoJson {
     pub max_us: u64,
     /// Completions over the threshold.
     pub slow_over_threshold: u64,
-    /// Bytes the process read over the window, from /proc.
-    pub rchar_bytes: u64,
-    /// Bytes the process wrote over the window, from /proc.
-    pub wchar_bytes: u64,
+    /// Bytes the process read over the window, from /proc. Null when the
+    /// window could not be differenced (a failed read, or a kernel that
+    /// prints no `rchar:` line), never the process's lifetime counter and
+    /// never zero.
+    pub rchar_bytes: Option<u64>,
+    /// Bytes the process wrote over the window, from /proc. Null when the
+    /// window could not be differenced (a failed read, or a kernel that
+    /// prints no `wchar:` line), never the process's lifetime counter and
+    /// never zero.
+    pub wchar_bytes: Option<u64>,
     /// The slowest completions over the threshold, longest first.
     pub slowest: Vec<SlowIoJson>,
     /// One row per block device.
@@ -465,7 +471,11 @@ pub struct IoDeviceJson {
 }
 
 /// Builds the `io` document's `data` object.
-pub fn io_json(stats: &crate::io::IoStats, rchar_bytes: u64, wchar_bytes: u64) -> IoJson {
+pub fn io_json(
+    stats: &crate::io::IoStats,
+    rchar_bytes: Option<u64>,
+    wchar_bytes: Option<u64>,
+) -> IoJson {
     let summary = stats.summary();
     IoJson {
         samples: stats.sample_count() as u64,
@@ -1044,7 +1054,7 @@ mod tests {
                 op: 2,
             },
         );
-        let value = value_of(&io_json(&stats, 100, 200));
+        let value = value_of(&io_json(&stats, Some(100), Some(200)));
         assert_eq!(value["samples"], serde_json::json!(1));
         assert_eq!(value["unmatched_requests"], serde_json::json!(1));
         assert_eq!(value["devices"][0]["other"], serde_json::json!(1));
@@ -1052,6 +1062,24 @@ mod tests {
         assert_eq!(value["wchar_bytes"], serde_json::json!(200));
         assert_eq!(value["threshold_us"], serde_json::json!(10_000));
         assert_eq!(value["devices"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn undifferenced_proc_io_counters_are_null_not_zero() {
+        let value = value_of(&io_json(&crate::io::IoStats::new(10_000_000), None, None));
+        // A measurement that was not taken is unavailable, which a consumer
+        // must not read as zero.
+        assert!(value["rchar_bytes"].is_null());
+        assert!(value["wchar_bytes"].is_null());
+
+        // One counter can be measured while the other is not.
+        let value = value_of(&io_json(
+            &crate::io::IoStats::new(10_000_000),
+            Some(0),
+            None,
+        ));
+        assert_eq!(value["rchar_bytes"], serde_json::json!(0));
+        assert!(value["wchar_bytes"].is_null());
     }
 
     #[test]
@@ -1069,6 +1097,10 @@ mod tests {
         value_of(&memory_json(None, false, &crate::memory::Sample::default()));
         value_of(&diagnose_json(&Evidence::default()));
         value_of(&cpu_json(&crate::cpu::CpuStats::default()));
-        value_of(&io_json(&crate::io::IoStats::new(10_000_000), 0, 0));
+        value_of(&io_json(
+            &crate::io::IoStats::new(10_000_000),
+            Some(0),
+            Some(0),
+        ));
     }
 }
