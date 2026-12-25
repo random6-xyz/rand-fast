@@ -813,7 +813,57 @@ unavailable with the reason, no attribution, no retransmission count, the
 startup warning naming `--trigger-retrans`, the other collectors unaffected)
 and two troubleshooting entries for the refusal and for 203/EXEC.
 
-### 24. Off-CPU wait-reason totals double-counted when one stack carried two coarse reasons
+### 22. `diagnose` ranked a Network cause from TCP measurements it published as null
+
+**Site:** `fast/src/diagnose.rs` (`collect_evidence`), `fast/src/scoring.rs`
+(`score_network`).
+
+When TCP attribution is unavailable, `collect_evidence` still filled
+`net_samples`, `retransmissions`, `net_rtt_p95_us` and
+`net_connect_p95_us` from `NetStats`, and `diagnose_json`
+(`fast/src/json_payloads.rs`) nulled them for publication, so the document said
+the TCP measurements were not taken. The ranking ran on the unmodified evidence
+and `score_network` gated the RTT term on `net_samples > 0` rather than on
+`tcp_available`, and the connect term on the value alone. The kernel keeps
+recording RTT samples for connections the target may not own, and
+`retain_verified` keeps a row the target *created* even when its descriptor
+table cannot corroborate it, so `fast diagnose` ranked a Network cause from
+numbers the same report printed as null - and `docs/reference.md` says the
+ranking "then falls back to independently measured off-CPU socket waits".
+With no off-CPU samples the evidence line read `0% of 0 us off-CPU waiting on a
+socket; TCP measurements unavailable (no ownership evidence)` beside a ranked
+Network cause at 100%.
+
+**Reproduction:**
+`diagnose::audit_network_findings::audit_unavailable_tcp_does_not_rank_network_from_nulled_measurements`
+hands `collect_evidence` a report whose attribution is unavailable
+(`network::NetReport::for_test_without_ownership`, added test-only) while its
+counters hold an RTT sample, two retransmissions and a completed handshake.
+Before the change it fails on the first assertion,
+`net_samples: left 3, right 0`, and the evidence scores a Network cause; after
+it the fields are empty, no cause is ranked and the document keeps them null.
+`scoring::tests::unavailable_tcp_is_not_scored_even_with_stale_values`, which
+only set `retrans_ratio` (a field the scorer does not read) and therefore
+passed on the broken code, now carries stale RTT, connect, rate and sample
+values: it fails before the change with
+`[Diagnosis { cause: "Network", confidence: 100.0, ... }]`.
+`diagnose::audit_network_findings::audit_unavailable_tcp_still_ranks_measured_socket_waits_and_names_the_signal`
+pins the fallback the change must not remove.
+
+**Fix:** `collect_evidence` gates every TCP-derived field on `net.available`:
+`net_samples` and `retransmissions` are zero, `net_rtt_p95_us` and
+`net_connect_p95_us` are `None` (`retrans_per_second` already was), so the
+evidence `fast diagnose` ranks is exactly the evidence it publishes.
+`score_network` gates the three TCP terms on `evidence.tcp_available` as well,
+matching its own contract that an unavailable signal contributes nothing, so a
+`RingEntry` restored from interval history cannot rank a nulled measurement
+either. The off-CPU socket-wait term is measured independently of attribution
+and is unchanged, and `describe_network` still names the unavailable TCP signal,
+so `docs/reference.md`'s fallback keeps working. Field names and meanings are
+unchanged; the JSON nulling in `diagnose_json` stays as a guard for evidence
+built by hand.
+
+### 23. Off-CPU wait-reason totals double-counted when one stack carried two coarse reasons
 
 **Site:** `fast/src/offcpu.rs` (`WaitStack`, `record_with`,
 `refine_stack_reason`, `refine_reasons`).
@@ -845,7 +895,7 @@ The stack's single displayed reason is the refined reason with the most time.
 
 ## Not reproduced
 
-### 22. Daemon restore and rotation accounting
+### 24. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -866,7 +916,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 23. TCP ownership attribution
+### 25. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.
