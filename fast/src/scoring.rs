@@ -151,7 +151,9 @@ fn ramp(value: f64, below: f64, above: f64) -> f64 {
 /// consuming a CPU and more usage cannot be attributed to contention, which
 /// is what a multi-worker fixture is for: several busy threads are worse off
 /// than one for a reason this signal cannot see, and the other signals pick
-/// that up.
+/// that up. The evidence still reports the measured percentage of one CPU,
+/// including values above 100 for a multithreaded process; only the severity
+/// saturates.
 fn score_cpu(evidence: &Evidence) -> Option<Severity> {
     // Usage can be measured without any on-CPU samples: the recorder reads it
     // from the target's accounting counters, while fast diagnose also has
@@ -160,8 +162,8 @@ fn score_cpu(evidence: &Evidence) -> Option<Severity> {
     if !evidence.cpu_available && evidence.cpu_samples == 0 {
         return None;
     }
-    let percent = evidence.cpu_percent.clamp(0.0, 100.0);
-    let on_cpu_share = percent / 100.0;
+    let measured = evidence.cpu_percent.max(0.0);
+    let on_cpu_share = measured / 100.0;
     let source = if evidence.cpu_samples > 0 {
         format!("over {} samples", evidence.cpu_samples)
     } else {
@@ -169,9 +171,11 @@ fn score_cpu(evidence: &Evidence) -> Option<Severity> {
     };
     Some(Severity {
         cause: "CPU contention",
+        // The ramp clamps at a full core; the evidence keeps the measured
+        // one-CPU percentage, which is above 100 for a multithreaded target.
         severity: ramp(on_cpu_share, 0.0, threshold::CPU_BUSY_SHARE),
         evidence: format!(
-            "{percent:.1}% of one CPU, so {:.0}% of wall time on CPU, {source}",
+            "{measured:.1}% of one CPU, so {:.0}% of wall time on CPU, {source}",
             on_cpu_share * 100.0,
         ),
     })
@@ -1125,6 +1129,18 @@ mod tests {
         assert_eq!(one.severity, 1.0);
         assert_eq!(two.severity, 1.0);
         assert_eq!(two.severity, one.severity);
+        // The severity saturates but the evidence still reports what was
+        // measured, so a 200% target is not described as a one-core target.
+        assert!(
+            one.evidence.starts_with("100.0% of one CPU"),
+            "{}",
+            one.evidence
+        );
+        assert!(
+            two.evidence.starts_with("200.0% of one CPU"),
+            "{}",
+            two.evidence
+        );
     }
 
     #[test]

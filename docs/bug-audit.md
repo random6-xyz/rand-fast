@@ -576,11 +576,17 @@ at any CPU count and two cores are 200%; an unreadable or per-CPU-line-less
 says "of one CPU" and prints ticks per CPU, its saturation line and
 `score_cpu` now see the documented one-CPU share, and a busy one-core target's
 severity rises by the CPU count until the ramp saturates at one full core as
-`score_cpu`'s comment says. The `cpu-saturation` scenario's `cpu_percent`
-floor is raised from 5 to 50 in `tools/scenarios.json` (regenerated
-`tools/scenarios.sh`) so the QEMU gate checks the one-CPU scale; the idle
-control's ceiling of 20 stays, because a sleeper waking every 50 ms still uses
-a small fraction of one core.
+`score_cpu`'s comment says, while the evidence line still prints the measured
+one-CPU percentage (196.8%, not a clamped 100.0%) with the severity clamped.
+The `cpu-saturation` scenario's `cpu_percent` floor is raised from 5 to 50 in
+`tools/scenarios.json` (regenerated `tools/scenarios.sh`) so the QEMU gate
+checks the one-CPU scale; the idle control's ceiling of 20 stays, because a
+sleeper waking every 50 ms still uses a small fraction of one core. On the
+one-CPU scale the multi-worker `lock-contention` and `block-io` fixtures also
+saturate the CPU signal (the guest measured 190.6% and 145.9% of one CPU), so
+the QEMU ranking check and those two scenarios now require the futex or disk
+cause to be measured and ranked, allowing CPU contention to lead, instead of
+requiring the old machine-share top-1 order.
 
 ## Not reproduced
 
