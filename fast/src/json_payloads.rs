@@ -154,7 +154,7 @@ pub fn network_json(report: &NetReport<'_>) -> NetJson {
     for endpoint in stats.slowest_endpoints() {
         let (p50, p95, p99) = endpoint.rtt_percentiles();
         let (connect_p50, connect_p95, _) = endpoint.connect_percentiles();
-        let role = if report.is_listener_port(endpoint.key.dport) {
+        let role = if report.is_listener_port(endpoint.key.sport) {
             "server"
         } else {
             "client"
