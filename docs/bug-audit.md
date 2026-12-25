@@ -707,9 +707,54 @@ reports. `offcpu_reason_from_state` and the scheduler-latency program in the
 same file do not read `prev_state` and are unchanged.
 `docs/reference.md` states which `prev_state` values count as a wait.
 
+### 20. CPU contention outranked the cause it was a consequence of
+
+**Site:** `fast/src/scoring.rs` (`score_cpu`, `named_wait_share`),
+`tools/qemu-smoke.sh` (`check_diagnose_ranking`), `tools/scenarios.json`
+(`block-io`, `lock-contention`).
+
+Since entry 16 made CPU usage a percentage of one CPU, `score_cpu` saturates at
+one full core. A multi-threaded process that burns a core while blocked on a
+futex or a disk request therefore reached severity 1.0 on the CPU signal and
+outranked the cause it was a consequence of: the guest ranked `CPU contention`
+at 50.1% ahead of `Lock contention` at 47.4% on `lock-hog` (94% of 53.6 s of
+off-CPU time on a futex over 48357 waits), and on `block-io` CPU contention
+tied Disk I/O at 49.6% and won the alphabetical tie-break. PR #139 accepted
+that by relaxing the assertions instead of the scoring. `score_cpu`'s own
+comment says the opposite: "CPU time is a consequence of every other cause as
+much as it is a cause of its own: sixteen threads fighting over a futex burn
+CPU between their waits, and a process that spends most of its life blocked is
+not 'CPU bound' just because it used a whole core while it had the chance."
+
+**Reproduction:**
+`scoring::tests::a_futex_convoy_ranks_lock_above_cpu_contention` (190.6% of
+one CPU plus 94% of off-CPU time on a futex) ranked CPU contention first before
+the change, and
+`scoring::tests::a_block_io_bound_process_ranks_disk_above_cpu_contention`
+(145.9% of one CPU plus 90% of off-CPU time waiting on I/O) ranked CPU
+contention first on the tie-break. Both pass after it.
+
+**Fix:** `named_wait_share` sums the off-CPU ratios attributed to a named
+blocking cause (futex, disk, socket, page). `score_cpu` keeps the honest
+one-CPU measurement and its one-core saturation, but multiplies its severity by
+`1 - named_wait_share` once `offcpu_samples` reaches the same
+`MIN_WAIT_SAMPLES` floor the wait signals use: a process whose off-CPU time is
+mostly a named wait is on CPU because of that wait. Unexplained sleep is not a
+named cause and does not discount CPU, and a single off-CPU sample is not a
+measurement (`scoring::tests::unexplained_sleep_does_not_discount_cpu`,
+`scoring::tests::a_single_offcpu_sample_does_not_discount_cpu`). The evidence
+line states the discount so the severity is not mistaken for the raw ramp. A
+process blocked on nothing, including one using two cores, still ranks CPU
+contention first (`scoring::tests::two_cores_with_no_waits_still_rank_cpu_contention_first`),
+and the recorder's diagnosis carries no off-CPU samples, so daemon rankings are
+unchanged. The strict guest expectations PR #139 relaxed are restored:
+`check_diagnose_ranking` again requires `Lock contention` first, and the
+`block-io` and `lock-contention` scenarios again declare `top1`
+(`tools/scenarios.sh` regenerated).
+
 ## Not reproduced
 
-### 20. Daemon restore and rotation accounting
+### 21. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -730,7 +775,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 21. TCP ownership attribution
+### 22. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.

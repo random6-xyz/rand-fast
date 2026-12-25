@@ -138,6 +138,21 @@ fn ramp(value: f64, below: f64, above: f64) -> f64 {
     (((value - below) / (above - below)).clamp(0.0, 1.0)).max(0.0)
 }
 
+/// Share of off-CPU time attributed to a named blocking cause: a futex, a
+/// disk request, a socket, or a page wait.
+///
+/// The four ratios come from one total, so they sum to at most one; the clamp
+/// guards a caller that supplies a set that does not. Ordinary sleep and
+/// unexplained waiting are deliberately left out: they are not a cause the
+/// ranking can name, so they must not discount CPU contention.
+fn named_wait_share(evidence: &Evidence) -> f64 {
+    (evidence.offcpu_futex_ratio.clamp(0.0, 1.0)
+        + evidence.offcpu_io_ratio.clamp(0.0, 1.0)
+        + evidence.offcpu_network_ratio.clamp(0.0, 1.0)
+        + evidence.offcpu_memory_ratio.clamp(0.0, 1.0))
+    .clamp(0.0, 1.0)
+}
+
 /// Scores the CPU signal.
 ///
 /// CPU time is a consequence of every other cause as much as it is a cause of
@@ -145,7 +160,16 @@ fn ramp(value: f64, below: f64, above: f64) -> f64 {
 /// and a process that spends most of its life blocked is not "CPU bound" just
 /// because it used a whole core while it had the chance. So the signal is the
 /// share of wall time spent on CPU, which is what separates a process that is
-/// genuinely compute-bound from one that is busy between waits.
+/// genuinely compute-bound from one that is busy between waits, discounted by
+/// the share of its off-CPU time that was a named blocking wait. A process
+/// whose off-CPU time is almost all futex waits is on CPU because it is
+/// contending on the lock, so the lock cause takes the share the CPU signal
+/// would otherwise claim.
+///
+/// The discount uses the same sample floor as the wait signals: a single pause
+/// is not a measurement of how the process spends its life, and must not erase
+/// a genuinely busy process. Unexplained sleep does not discount CPU because
+/// it is not a named cause.
 ///
 /// Saturation is one full core. Beyond that the process is already fully
 /// consuming a CPU and more usage cannot be attributed to contention, which
@@ -169,15 +193,31 @@ fn score_cpu(evidence: &Evidence) -> Option<Severity> {
     } else {
         "from process accounting".to_string()
     };
+    // A process whose off-CPU time is mostly a named wait is on CPU because of
+    // that wait. The ratio needs the wait signals' sample floor to count as a
+    // measurement; below it the pause could be a single stall.
+    let blocked = if evidence.offcpu_samples >= threshold::MIN_WAIT_SAMPLES {
+        named_wait_share(evidence)
+    } else {
+        0.0
+    };
+    // The ramp clamps at a full core; the evidence keeps the measured
+    // one-CPU percentage, which is above 100 for a multithreaded target.
+    let busy = ramp(on_cpu_share, 0.0, threshold::CPU_BUSY_SHARE);
+    let mut detail = format!(
+        "{measured:.1}% of one CPU, so {:.0}% of wall time on CPU, {source}",
+        on_cpu_share * 100.0,
+    );
+    if blocked > 0.0 {
+        detail.push_str(&format!(
+            ", discounted {:.1}% because that share of off-CPU time was a named wait",
+            blocked * 100.0
+        ));
+    }
     Some(Severity {
         cause: "CPU contention",
-        // The ramp clamps at a full core; the evidence keeps the measured
-        // one-CPU percentage, which is above 100 for a multithreaded target.
-        severity: ramp(on_cpu_share, 0.0, threshold::CPU_BUSY_SHARE),
-        evidence: format!(
-            "{measured:.1}% of one CPU, so {:.0}% of wall time on CPU, {source}",
-            on_cpu_share * 100.0,
-        ),
+        severity: busy * (1.0 - blocked),
+        evidence: detail,
     })
 }
 
@@ -471,14 +511,7 @@ fn score_other_wait(evidence: &Evidence) -> Option<Severity> {
     // the disk signal and page waits to the memory one, so counting them again
     // as "other" would report a hundred percent of a cause that is already
     // named, which is worse than saying nothing.
-    // The shares come from one total, so they sum to at most one; the clamp
-    // guards a caller that supplies a set that does not.
-    let unexplained = (1.0
-        - evidence.offcpu_futex_ratio.clamp(0.0, 1.0)
-        - evidence.offcpu_io_ratio.clamp(0.0, 1.0)
-        - evidence.offcpu_network_ratio.clamp(0.0, 1.0)
-        - evidence.offcpu_memory_ratio.clamp(0.0, 1.0))
-    .clamp(0.0, 1.0);
+    let unexplained = (1.0 - named_wait_share(evidence)).clamp(0.0, 1.0);
     if unexplained < threshold::FUTEX_SHARE {
         return None;
     }
@@ -580,6 +613,117 @@ mod tests {
         let ranked = score(&evidence);
         assert_eq!(ranked[0].cause, "Lock contention");
         assert!(ranked[0].confidence > 60.0, "{:?}", ranked[0]);
+    }
+
+    #[test]
+    fn a_futex_convoy_ranks_lock_above_cpu_contention() {
+        // The guest's lock-hog fixture: sixteen threads convoying on one
+        // futex. The one-CPU scale reports the busy critical sections at more
+        // than a core, and the old CPU ramp saturated there and outranked the
+        // lock the process was actually blocked on. The 94% of off-CPU time
+        // spent on the futex has to discount that CPU share.
+        let evidence = Evidence {
+            cpu_samples: 4_000,
+            cpu_percent: 190.6,
+            offcpu_samples: 48_357,
+            offcpu_total_us: 53_559_730,
+            offcpu_futex_ratio: 0.94,
+            ..idle()
+        };
+        let ranked = score(&evidence);
+        assert_eq!(ranked[0].cause, "Lock contention", "{ranked:?}");
+        let cpu = ranked
+            .iter()
+            .find(|d| d.cause == "CPU contention")
+            .expect("CPU contention is still a measured cause");
+        assert!(
+            cpu.confidence < ranked[0].confidence,
+            "lock must lead: {ranked:?}"
+        );
+        assert!(
+            cpu.evidence[0].contains("discounted"),
+            "the evidence must state the discount: {:?}",
+            cpu.evidence
+        );
+    }
+
+    #[test]
+    fn a_block_io_bound_process_ranks_disk_above_cpu_contention() {
+        // The guest's io-hog fixture: O_DIRECT reads that also keep the CPU
+        // busy. Disk I/O and CPU contention both reach the top of their ramps
+        // on the one-CPU scale, so the tie must not go to CPU by name.
+        let evidence = Evidence {
+            cpu_samples: 4_000,
+            cpu_percent: 145.9,
+            io_samples: 50_000,
+            io_p99_us: 80_000,
+            io_slow: 900,
+            io_slow_available: true,
+            offcpu_samples: 20_000,
+            offcpu_total_us: 20_000_000,
+            offcpu_io_ratio: 0.9,
+            ..idle()
+        };
+        let ranked = score(&evidence);
+        assert_eq!(ranked[0].cause, "Disk I/O", "{ranked:?}");
+        let cpu = ranked
+            .iter()
+            .find(|d| d.cause == "CPU contention")
+            .expect("CPU contention is still a measured cause");
+        assert!(
+            cpu.confidence < ranked[0].confidence,
+            "disk must lead: {ranked:?}"
+        );
+    }
+
+    #[test]
+    fn two_cores_with_no_waits_still_rank_cpu_contention_first() {
+        // No off-CPU wait means nothing discounts the CPU signal, and the
+        // saturated severity still leads a process blocked on nothing.
+        let evidence = Evidence {
+            cpu_samples: 4_000,
+            cpu_percent: 200.0,
+            ..idle()
+        };
+        let ranked = score(&evidence);
+        assert_eq!(ranked[0].cause, "CPU contention");
+        assert_eq!(score_cpu(&evidence).unwrap().severity, 1.0);
+    }
+
+    #[test]
+    fn a_single_offcpu_sample_does_not_discount_cpu() {
+        // A share over one wait is not a measurement of how the process spends
+        // its life, so the same sample floor the wait signals use applies to
+        // the discount.
+        let evidence = Evidence {
+            cpu_samples: 4_000,
+            cpu_percent: 99.0,
+            offcpu_samples: 1,
+            offcpu_total_us: 2_000,
+            offcpu_futex_ratio: 1.0,
+            ..idle()
+        };
+        let cpu = score_cpu(&evidence).unwrap();
+        assert_eq!(cpu.severity, 1.0);
+        assert!(!cpu.evidence.contains("discounted"), "{}", cpu.evidence);
+        assert_eq!(score(&evidence)[0].cause, "CPU contention");
+    }
+
+    #[test]
+    fn unexplained_sleep_does_not_discount_cpu() {
+        // Waiting no named cause explains is not evidence of a blocking cause,
+        // so it must not reduce a measured CPU signal.
+        let evidence = Evidence {
+            cpu_samples: 4_000,
+            cpu_percent: 99.0,
+            offcpu_samples: 10_000,
+            offcpu_total_us: 1_000_000,
+            ..idle()
+        };
+        let cpu = score_cpu(&evidence).unwrap();
+        assert_eq!(cpu.severity, 1.0);
+        assert!(!cpu.evidence.contains("discounted"), "{}", cpu.evidence);
+        assert_eq!(score(&evidence)[0].cause, "CPU contention");
     }
 
     #[test]

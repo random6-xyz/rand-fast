@@ -863,12 +863,10 @@ check_diagnose_parallel() {
 # Proves the ranking comes from measurements rather than from the machine.
 #
 # The old implementation read /proc/loadavg and reported a CPU confidence for a
-# process that was blocked on a futex and using no CPU at all. The lock fixture
-# also burns CPU in its short critical sections, so on the documented one-CPU
-# scale that CPU time can saturate the CPU signal and lead the ranking. The
-# check is that the futex wait is still ranked from its own measurement (a
-# ranking taken from machine load never measures the futex at all) and that
-# every ranked line carries measurements.
+# process that was blocked on a futex and using no CPU at all. The check is
+# that a futex-bound process is ranked on its futex time, with CPU contention
+# discounted because almost all of its off-CPU time is that wait, which is only
+# possible if the ranking is computed from what was measured about the process.
 check_diagnose_ranking() {
     local report="$OUT_DIR/diagnose-load.txt"
     if [ ! -f "$report" ]; then
@@ -883,22 +881,10 @@ check_diagnose_ranking() {
         FAILURES=$((FAILURES + 1))
         return
     fi
-    # On the one-CPU scale the fixture's own CPU time can saturate the CPU
-    # signal, so either measured cause may lead; the futex wait still has to
-    # appear in the ranking with its measured evidence.
-    case "$top" in
-        CPU|Lock) ;;
-        *)
-            echo "diagnose ranking: FAIL (lock-hog ranked '$top' first, expected CPU or Lock contention)"
-            grep -A 6 '^Ranked causes' "$report" | sed 's/^/    /' >&2
-            FAILURES=$((FAILURES + 1))
-            return
-            ;;
-    esac
-    if ! awk '/^Ranked causes/ { f = 1; next }
-              f && /^ *[0-9][0-9]*\. Lock contention/ { found = 1 }
-              END { exit found ? 0 : 1 }' "$report"; then
-        echo "diagnose ranking: FAIL (lock-hog ranked '$top' first but Lock contention was not ranked)"
+    # The lock fixture holds the futex long enough to make lock wait dominate
+    # the short CPU critical section, so it should rank first consistently.
+    if [ "$top" != "Lock" ]; then
+        echo "diagnose ranking: FAIL (lock-hog ranked '$top' first, expected Lock contention)"
         grep -A 6 '^Ranked causes' "$report" | sed 's/^/    /' >&2
         FAILURES=$((FAILURES + 1))
         return

@@ -42,7 +42,7 @@ scenario_expected_2='Disk I/O'
 scenario_bg_2_count=0
 scenario_check_2() {
     measured_min io_samples 1
-    contains_any 'Disk I/O'
+    top1_any 'Disk I/O'
     report_ops_min 1
 }
 
@@ -57,7 +57,7 @@ scenario_bg_3_count=0
 scenario_check_3() {
     measured_min offcpu_samples 100
     measured_min offcpu_futex_ratio 0.2
-    contains_any 'Lock contention'
+    top1_any 'Lock contention'
     report_ops_min 1
 }
 
