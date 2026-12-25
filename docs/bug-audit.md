@@ -490,9 +490,57 @@ a bundle by name instead of rendering it. The v3 report fields, the embedded
 bundle documents and `docs/reference.md`'s interval description are updated
 accordingly.
 
+### 15. TCP role was decided by the remote port
+
+**Site:** `fast/src/tcp.rs` (`Ownership::reconcile_connections`),
+`fast/src/json_payloads.rs` (`network_json`), `fast-ebpf/src/main.rs`
+(`listener_owner`).
+
+`listener_ports` holds the local ports the target listens on, and a `TcpKey`
+carries the local port in `sport` and the remote port in `dport`
+(`tcp_ownership::parse_net_table` builds
+`TcpKey::new(family, local_addr, sport, remote_addr, dport)`, and
+`ListenKey.port` is the listener's `sport`). Every role decision compared
+the remote port instead: the seeded owner's role and `listener_port` in
+`Ownership::reconcile_connections`, the report's `role` field in
+`network_json`, and both the exact and wildcard candidates in
+`listener_owner`. An accepted connection (local port = the listening port,
+remote port = the peer's ephemeral port) was therefore published as
+`role: client` with `listener_port: 0`, and an outbound connection to a
+remote port the target listens on was published as `role: server`. On the
+kernel side the lookup missed accepted connections and the wildcard candidate
+matched any socket whose *remote* port equalled a port the target listens on, so
+another process's outbound connection to that port was written into
+`TCP_OWNERS` with the target's tgid and `TCP_ROLE_SERVER`; its RTT
+samples and retransmissions were added to the target's totals and the
+recorder's `--trigger-retrans` could fire on it.
+
+**Reproduction:**
+`tcp::tests::audit_an_accepted_connection_is_recognised_by_its_local_port`
+(listener on 5432 plus an accepted connection `sport=5432, dport=50000`)
+fails before the change with `left: 1 (TCP_ROLE_CLIENT) right: 2
+(TCP_ROLE_SERVER)`, and
+`tcp::tests::audit_an_outbound_connection_to_a_port_the_target_listens_on_is_a_client`
+(listener on 5432 plus an outbound connection `sport=40000, dport=5432`)
+fails with `left: 2 right: 1`. The older
+`tcp::tests::an_accepted_connection_is_a_server_while_the_listener_is_held`
+passed only because it modelled the accepted socket backwards
+(`connection(50000, 5432, ...)`, local 50000, remote 5432), so it now uses
+`connection(5432, 50000, ...)` and pins the server role on the local port.
+The eBPF lookup has no host test (`fast-ebpf` has `test = false` and
+the function dereferences the map); `tools/qemu-smoke.sh`'s tcp-ownership
+scenario pins it.
+
+**Fix:** every comparison uses the local port: `socket.key.sport` in
+`Ownership::reconcile_connections` for both the role and `listener_port`,
+`endpoint.key.sport` in `network_json`, and `port: key.sport` in both
+`listener_owner` candidates with `listener_port: key.sport` on the returned
+owner. `listener_port` still means the port the connection was accepted on;
+with the fix it is the local port.
+
 ## Not reproduced
 
-### 15. Daemon restore and rotation accounting
+### 16. Daemon restore and rotation accounting
 
 Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 
@@ -513,7 +561,7 @@ Checked `Restored`/`restore_ring` and `daemon_storage::rotate_with`.
 No failing test was produced. The count cap skipping `current` is deliberate:
 the bundle being written is the one the reader came for.
 
-### 16. TCP ownership attribution
+### 17. TCP ownership attribution
 
 Checked `tcp_ownership::parse_net_table` / `parse_endpoint` /
 `read_inventory`, and `tcp::Ownership::reconcile`.

@@ -286,7 +286,7 @@ impl Ownership {
             if kernel_owner(&socket.key) {
                 continue;
             }
-            let role = if self.listener_ports.contains(&socket.key.dport) {
+            let role = if self.listener_ports.contains(&socket.key.sport) {
                 TCP_ROLE_SERVER
             } else {
                 TCP_ROLE_CLIENT
@@ -300,7 +300,7 @@ impl Ownership {
                 start_ns: 0,
                 last_sample_ns: 0,
                 listener_port: if role == TCP_ROLE_SERVER {
-                    socket.key.dport
+                    socket.key.sport
                 } else {
                     0
                 },
@@ -686,19 +686,57 @@ mod tests {
     #[test]
     fn an_accepted_connection_is_a_server_while_the_listener_is_held() {
         let mut state = reporting();
+        // An accepted socket has the listening port as its local port and
+        // the peer's ephemeral port as its remote port.
         let accepted = inventory(
-            vec![connection(50000, 5432, 21), listening(listener(5432), 20)],
+            vec![connection(5432, 50000, 21), listening(listener(5432), 20)],
             vec![listener(5432)],
         );
         let plan = step(&mut state, &accepted);
         let owner = plan
             .put_owners
             .iter()
-            .find(|(key, _)| key.sport == 50000)
+            .find(|(key, _)| key.sport == 5432)
             .expect("the accepted connection is seeded")
             .1;
         assert_eq!(owner.role, TCP_ROLE_SERVER);
         assert_eq!(owner.listener_port, 5432);
+    }
+
+    #[test]
+    fn audit_an_accepted_connection_is_recognised_by_its_local_port() {
+        let mut state = reporting();
+        let accepted = inventory(
+            vec![connection(5432, 50000, 51), listening(listener(5432), 52)],
+            vec![listener(5432)],
+        );
+        let plan = step(&mut state, &accepted);
+        let owner = plan
+            .put_owners
+            .iter()
+            .find(|(key, _)| key.sport == 5432 && key.dport == 50000)
+            .expect("the accepted connection is seeded")
+            .1;
+        assert_eq!(owner.role, TCP_ROLE_SERVER);
+        assert_eq!(owner.listener_port, 5432);
+    }
+
+    #[test]
+    fn audit_an_outbound_connection_to_a_port_the_target_listens_on_is_a_client() {
+        let mut state = reporting();
+        let outbound = inventory(
+            vec![connection(40000, 5432, 53), listening(listener(5432), 54)],
+            vec![listener(5432)],
+        );
+        let plan = step(&mut state, &outbound);
+        let owner = plan
+            .put_owners
+            .iter()
+            .find(|(key, _)| key.sport == 40000 && key.dport == 5432)
+            .expect("the outbound connection is seeded")
+            .1;
+        assert_eq!(owner.role, TCP_ROLE_CLIENT);
+        assert_eq!(owner.listener_port, 0);
     }
 
     #[test]

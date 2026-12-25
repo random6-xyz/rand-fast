@@ -703,12 +703,12 @@ fn emit_conn(ctx: &TracePointContext, key: &TcpKey, start_ns: u64, now_ns: u64, 
 fn listener_owner(key: &TcpKey) -> Option<TcpOwner> {
     let exact = ListenKey {
         family: key.family,
-        port: key.dport,
+        port: key.sport,
         addr: key.saddr,
     };
     let wildcard = ListenKey {
         family: key.family,
-        port: key.dport,
+        port: key.sport,
         addr: [0u8; 16],
     };
     for candidate in [&exact, &wildcard] {
@@ -726,7 +726,7 @@ fn listener_owner(key: &TcpKey) -> Option<TcpOwner> {
                 // kernel sets a child's initial TCP_SYN_RECV state directly.
                 start_ns: 0,
                 last_sample_ns: 0,
-                listener_port: key.dport,
+                listener_port: key.sport,
                 _pad2: [0u8; 6],
             });
         }
