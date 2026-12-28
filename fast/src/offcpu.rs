@@ -168,9 +168,16 @@ pub struct WaitStack {
     pub total_ns: u64,
     /// Longest single wait, in nanoseconds.
     pub max_ns: u64,
-    /// The reason the last event for this stack resolved to. A stack is one
-    /// blocking path, so it has one reason.
+    /// The reason most of this stack's wait time resolved to. A stack is one
+    /// blocking path, so after refinement it normally has one reason, but
+    /// until then this is the coarse reason of the last event recorded here.
     pub reason: WaitReason,
+    /// The coarse-reason buckets this stack contributed to. A stack can be
+    /// reached with more than one coarse reason (an interruptible and an
+    /// uninterruptible wait, or several failed stack captures under the same
+    /// negative id), so refining it has to move every bucket it actually
+    /// filled, not only the last one.
+    by_reason: BTreeMap<WaitReason, ReasonTotals>,
 }
 
 /// Aggregated off-CPU statistics for one run.
@@ -207,39 +214,66 @@ impl OffCpuStats {
         entry.total_ns = entry.total_ns.saturating_add(event.wait_ns);
         entry.max_ns = entry.max_ns.max(event.wait_ns);
         entry.reason = reason;
+        let stack_bucket = entry.by_reason.entry(reason).or_default();
+        stack_bucket.samples += 1;
+        stack_bucket.total_ns = stack_bucket.total_ns.saturating_add(event.wait_ns);
 
         let totals = self.by_reason.entry(reason).or_default();
         totals.samples += 1;
         totals.total_ns = totals.total_ns.saturating_add(event.wait_ns);
     }
 
-    /// Replaces the reason of every wait attributed to a stack, once that
-    /// stack has been symbolized.
+    /// Moves each coarse bucket of one stack into its refined bucket, once
+    /// that stack has been symbolized.
     ///
     /// Reasons are counted per reason as events arrive, but the finer
     /// classification needs the stack, which is only read after collection
-    /// has finished. The wait itself is counted in exactly one bucket either
-    /// way, so the totals stay consistent.
-    fn refine_stack_reason(&mut self, stack_id: i64, reason: WaitReason) {
+    /// has finished. A stack can hold waits from several coarse buckets, so
+    /// each bucket is subtracted from where it was counted and added to the
+    /// refined one. That keeps the sum of the reason totals equal to the
+    /// overall total, which is the invariant the report's percentages rely
+    /// on.
+    fn refine_stack_with(&mut self, stack_id: i64, refine: impl Fn(WaitReason) -> WaitReason) {
         let Some(entry) = self.by_stack.get_mut(&stack_id) else {
             return;
         };
-        if entry.reason == reason {
-            return;
-        }
-        let samples = entry.samples;
-        let total_ns = entry.total_ns;
-        if let Some(previous) = self.by_reason.get_mut(&entry.reason) {
-            previous.samples = previous.samples.saturating_sub(samples);
-            previous.total_ns = previous.total_ns.saturating_sub(total_ns);
-            if previous.samples == 0 {
-                self.by_reason.remove(&entry.reason);
+        let breakdown = std::mem::take(&mut entry.by_reason);
+        let mut merged: BTreeMap<WaitReason, ReasonTotals> = BTreeMap::new();
+        for (coarse, totals) in breakdown {
+            let refined = refine(coarse);
+            if let Some(previous) = self.by_reason.get_mut(&coarse) {
+                previous.samples = previous.samples.saturating_sub(totals.samples);
+                previous.total_ns = previous.total_ns.saturating_sub(totals.total_ns);
+                if previous.samples == 0 {
+                    self.by_reason.remove(&coarse);
+                }
             }
+            let bucket = self.by_reason.entry(refined).or_default();
+            bucket.samples += totals.samples;
+            bucket.total_ns = bucket.total_ns.saturating_add(totals.total_ns);
+            let stack_bucket = merged.entry(refined).or_default();
+            stack_bucket.samples += totals.samples;
+            stack_bucket.total_ns = stack_bucket.total_ns.saturating_add(totals.total_ns);
         }
-        let totals = self.by_reason.entry(reason).or_default();
-        totals.samples += samples;
-        totals.total_ns = totals.total_ns.saturating_add(total_ns);
-        entry.reason = reason;
+        entry.by_reason = merged;
+        entry.reason = entry
+            .by_reason
+            .iter()
+            .max_by(|a, b| a.1.total_ns.cmp(&b.1.total_ns).then(b.0.cmp(a.0)))
+            .map(|(reason, _)| *reason)
+            .unwrap_or(entry.reason);
+    }
+
+    /// Replaces the reason of every wait attributed to a stack, once that
+    /// stack has been symbolized.
+    #[cfg(test)]
+    fn refine_stack_reason(&mut self, stack_id: i64, reason: WaitReason) {
+        self.refine_stack_with(stack_id, |_| reason);
+    }
+
+    /// Refines a stack's coarse buckets from its symbolized blocking frames.
+    fn refine_stack_from_frames(&mut self, stack_id: i64, frames: &[Frame]) {
+        self.refine_stack_with(stack_id, |coarse| coarse.refine(frames));
     }
 
     fn record_lost(&mut self, count: u64) {
@@ -347,16 +381,11 @@ pub fn refine_reasons(
 ) {
     let stack_ids: Vec<i64> = stats.by_stack.keys().copied().collect();
     for stack_id in stack_ids {
-        let coarse = stats
-            .by_stack
-            .get(&stack_id)
-            .map(|stack| stack.reason)
-            .unwrap_or(WaitReason::Unknown);
         let frames = match stack_maps.read(stack_id, false) {
             Ok(ips) => symbolizer.kernel_frames(&ips),
             Err(_) => Vec::new(),
         };
-        stats.refine_stack_reason(stack_id, coarse.refine(&frames));
+        stats.refine_stack_from_frames(stack_id, &frames);
     }
 }
 
@@ -651,6 +680,73 @@ mod tests {
         assert!(!reasons.iter().any(|(r, _)| *r == WaitReason::Wait));
         // Refining must not change the overall total.
         assert_eq!(s.total_ns(), 9_000);
+    }
+
+    fn reason_total_ns(s: &OffCpuStats) -> u64 {
+        s.reasons_by_total_time()
+            .iter()
+            .map(|(_, totals)| totals.total_ns)
+            .sum()
+    }
+
+    #[test]
+    fn audit_refining_a_stack_with_mixed_coarse_reasons_keeps_reason_totals_equal_to_the_total() {
+        let mut s = OffCpuStats::default();
+        // One blocking path observed once as an interruptible wait and once
+        // as an I/O wait. Refining it must move both buckets, not just the
+        // last one.
+        s.record(event(1_000, 7, OFFCPU_REASON_WAIT));
+        s.record(event(2_000, 7, OFFCPU_REASON_IO));
+        assert_eq!(reason_total_ns(&s), s.total_ns());
+
+        s.refine_stack_reason(7, WaitReason::Futex);
+
+        let reasons = s.reasons_by_total_time();
+        assert_eq!(reasons.len(), 1);
+        assert_eq!(reasons[0].0, WaitReason::Futex);
+        assert_eq!(reasons[0].1.samples, 2);
+        assert_eq!(reasons[0].1.total_ns, 3_000);
+        assert_eq!(reason_total_ns(&s), s.total_ns());
+    }
+
+    #[test]
+    fn refining_a_mixed_stack_without_a_named_frame_keeps_each_coarse_bucket() {
+        let mut s = OffCpuStats::default();
+        s.record(event(1_000, 7, OFFCPU_REASON_WAIT));
+        s.record(event(2_000, 7, OFFCPU_REASON_IO));
+
+        // An unresolved stack degrades each coarse bucket on its own:
+        // interruptible becomes a plain sleep, I/O stays I/O.
+        s.refine_stack_from_frames(7, &[]);
+
+        let reasons = s.reasons_by_total_time();
+        assert!(
+            reasons
+                .iter()
+                .any(|(r, t)| *r == WaitReason::Sleep && t.total_ns == 1_000 && t.samples == 1)
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|(r, t)| *r == WaitReason::Io && t.total_ns == 2_000 && t.samples == 1)
+        );
+        assert_eq!(reason_total_ns(&s), s.total_ns());
+    }
+
+    #[test]
+    fn refining_a_mixed_stack_from_frames_moves_every_bucket_to_the_named_cause() {
+        let mut s = OffCpuStats::default();
+        s.record(event(1_000, 7, OFFCPU_REASON_WAIT));
+        s.record(event(2_000, 7, OFFCPU_REASON_IO));
+        let frames = vec![frame("__schedule"), frame("futex_wait_queue_me")];
+
+        s.refine_stack_from_frames(7, &frames);
+
+        let reasons = s.reasons_by_total_time();
+        assert_eq!(reasons.len(), 1);
+        assert_eq!(reasons[0].0, WaitReason::Futex);
+        assert_eq!(reasons[0].1.total_ns, 3_000);
+        assert_eq!(reason_total_ns(&s), s.total_ns());
     }
 
     #[test]
