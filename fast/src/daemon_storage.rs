@@ -420,18 +420,14 @@ impl Output {
                 continue;
             }
             let recorded = recorded_at_unix_s(&dir);
-            candidates.push((name, recorded));
+            candidates.push((name, recorded, dir));
         }
         // Newest first by recorded wall clock, then name, so a bundle from a
         // `--restore false` run is not hidden behind an older elapsed stamp.
+        // The bundle directory stays open from the check above, so the bundle
+        // read here is the one that was checked.
         candidates.sort_by(|left, right| oldest_first((left.1, &left.0), (right.1, &right.0)));
-        for (name, _) in candidates.into_iter().rev() {
-            let Ok(dir) = open_dir(&self.dir, &name) else {
-                continue;
-            };
-            if trusted(&dir).is_err() {
-                continue;
-            }
+        for (_, _, dir) in candidates.into_iter().rev() {
             let Ok(file) = openat(
                 &dir,
                 OsStr::new(INTERVALS),
