@@ -6,6 +6,12 @@
 #
 # A PID is not stable across a redeploy; stop the old instance and start a new
 # one with the new PID rather than pointing two recorders at one directory.
+#
+# The unit expects the binary at the path ExecStart names. Install it there
+# first; neither the release archive nor a source build puts it in place, and
+# docs/operations.md gives the procedure:
+#
+#   install -D -m 0755 fast /usr/local/bin/fast
 [Unit]
 Description=rand-fast flight recorder for PID %i
 Documentation=https://github.com/random6-xyz/rand-fast/blob/main/docs/operations.md
@@ -23,8 +29,29 @@ User=root
 # The recorder needs to load eBPF and read perf events, and on kernels before
 # 5.8 it also needs CAP_SYS_ADMIN to do so. It reads the target's descriptors
 # and socket tables, so it cannot be confined away from /proc.
+#
+# The bounding set is an allowlist, and root would otherwise hold every
+# capability, so only these are granted:
+#
+#   CAP_BPF, CAP_PERFMON        load the eBPF object and open perf events
+#                               (kernel 5.8+)
+#   CAP_SYS_ADMIN               the same, on kernels before 5.8
+#   CAP_SYS_RESOURCE            raise RLIMIT_MEMLOCK for the map and ring
+#                               buffer memory the loader asks for
+#   CAP_SYS_PTRACE              pass procfs's ptrace check on /proc/<pid>/fd,
+#                               which is how a descriptor of a process owned by
+#                               another user is listed; without it socket
+#                               ownership is unavailable, TCP attribution is
+#                               off and --trigger-retrans can never fire
+#   CAP_DAC_READ_SEARCH         read the target's /proc/<pid>/net/tcp{,6}
+#                               tables regardless of their ownership bits
+#
+# The normal case for this unit is supervising a non-root service, so the two
+# read capabilities are required, not optional. Nothing else is granted: the
+# recorder loads no module, changes no network configuration and spawns no
+# child that would need its own privilege.
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes

@@ -48,6 +48,9 @@ The build produces `target/release/fast`, `target/release/sched-workload`, and
 13. `python3 tools/test-kernel-changes.py`: the PR change classifier catches
     kernel-sensitive paths and reports comparison errors
 14. `tools/check-license-metadata.sh`: workspace license metadata
+15. `tools/test-systemd-unit.sh`: the systemd unit's capability bounding set,
+    the install path its `ExecStart` names, and what the operations guide
+    tells the operator about both
 
 The gate succeeds only when the script exits zero. The eBPF verifier and real
 kernel behavior require the separate QEMU gate below; a host-only gate is not a

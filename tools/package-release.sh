@@ -40,6 +40,9 @@ cargo about generate about.hbs > "$ASSET_DIR/THIRD-PARTY-LICENSES.md"
 rm -rf "$PACKAGE_DIR"
 mkdir -p "$PACKAGE_DIR"
 install -m 0755 "$ROOT/target/$TARGET/release/fast" "$PACKAGE_DIR/fast"
+# The systemd unit ships next to the binary so the documented install step
+# works from an extracted archive, not only from a checkout.
+install -m 0644 "$ROOT/contrib/systemd/rand-fast@.service" "$PACKAGE_DIR/rand-fast@.service"
 install -m 0644 "$ROOT/README.md" "$ROOT/LICENSE-APACHE" "$ROOT/LICENSE-MIT" \
     "$ASSET_DIR/THIRD-PARTY-LICENSES.md" "$PACKAGE_DIR/"
 "$PACKAGE_DIR/fast" --help >/dev/null

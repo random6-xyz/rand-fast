@@ -27,13 +27,21 @@ warning.
 ### Under systemd
 
 `contrib/systemd/rand-fast@.service` is a template unit that starts a recorder
-for one process ID:
+for one process ID. It runs `/usr/local/bin/fast`, and neither the release
+archive nor a source build puts the binary there: the archive extracts a bare
+`fast` into the unpacked directory and a build leaves `target/release/fast`.
+Install the binary at the path the unit names before enabling it:
 
 ```bash
+sudo install -D -m 0755 fast /usr/local/bin/fast
 sudo install -D -m 0644 contrib/systemd/rand-fast@.service /etc/systemd/system/rand-fast@.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now rand-fast@1234
 ```
+
+A release archive ships a copy of the unit next to `fast`, so use
+`rand-fast@.service` in place of `contrib/systemd/rand-fast@.service` on the
+second line when installing from an archive rather than from a checkout.
 
 The unit runs as root with `StateDirectory=rand-fast`, so bundles land in
 `/var/lib/rand-fast/incidents`, and keeps the newest 200 bundles. It leaves
@@ -52,6 +60,45 @@ A recorder is tied to a process ID, which is not stable across a redeploy.
 Start a new instance with the new PID and stop the old one; do not point two
 recorders at the same output directory, because both would rotate the other's
 bundles.
+
+#### What the unit can read
+
+`CapabilityBoundingSet=` is an allowlist, not an addition: systemd runs the
+service with those capabilities and no others, so a capability left out is one
+root no longer has. The shipped unit grants six:
+
+| Capability | Why the recorder needs it |
+| --- | --- |
+| `CAP_BPF`, `CAP_PERFMON` | Load the eBPF object and open perf events (kernel 5.8+) |
+| `CAP_SYS_ADMIN` | The same, on kernels before 5.8 |
+| `CAP_SYS_RESOURCE` | Raise `RLIMIT_MEMLOCK` for the maps and ring buffers the loader asks for |
+| `CAP_SYS_PTRACE` | Pass procfs's ptrace check on `/proc/<pid>/fd` |
+| `CAP_DAC_READ_SEARCH` | Read `/proc/<pid>/net/tcp{,6}` regardless of their ownership bits |
+
+The two read capabilities are the ones a narrowed service needs and an
+unconfined root shell hides. Socket ownership is evidenced by listing the
+target's descriptors in `/proc/<pid>/fd` and matching their inodes against the
+namespace's socket table. Listing another user's descriptors passes a ptrace
+check, which needs `CAP_SYS_PTRACE` (or the same user as the target); a uid 0
+process whose bounding set drops it is refused like anyone else. That is the
+normal case for this unit, since it supervises a non-root service.
+
+When a read is refused, the recorder says so and keeps measuring everything
+else. `cannot list /proc/<pid>/fd: Permission denied` (or the `/proc/<pid>/net`
+equivalent) makes socket ownership unavailable, so TCP is reported as
+unavailable with that reason, no connection is attributed, no retransmission
+count is published, and the recorder warns at startup that
+`--trigger-retrans` is configured but cannot fire. The scheduler, CPU, block
+I/O, off-CPU and memory collectors do not read those tables and are unaffected.
+`--trigger-retrans off` silences the warning; the honest fix is to restore the
+capability, or to run the recorder as the same user as the target.
+
+The rest of the unit's hardening does not read the target at all:
+`ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=yes`,
+`RestrictAddressFamilies=AF_UNIX AF_NETLINK`, `LockPersonality=yes` and
+`NoNewPrivileges=yes` leave `/proc` readable and `/var/lib/rand-fast`
+writable, which is all the recorder needs. Verify a local change to the set
+with `tools/test-systemd-unit.sh`; the host gate runs it.
 
 ## Read what was recorded
 
@@ -123,5 +170,14 @@ leave thousands of small bundles, which makes `list` and `summary` slow to read.
 - `is unreadable` or `is damaged`: a bundle was changed after the recorder
   wrote it, or a write was interrupted. The message names the file; the bundle
   is not repaired or guessed at.
+- `cannot list /proc/<pid>/fd: Permission denied`, followed by
+  `--trigger-retrans is configured but cannot fire`: the recorder cannot read
+  the target's descriptors, so no connection can be attributed. Under systemd
+  this means the unit's `CapabilityBoundingSet` was narrowed further than the
+  shipped one; `CAP_SYS_PTRACE` is what the ptrace check on `/proc/<pid>/fd`
+  asks for, and the other collectors keep working without it.
+- The systemd unit fails to start with `ExecStart` and status 203/EXEC: the
+  binary is not at `/usr/local/bin/fast`. Install it there as shown under
+  [Under systemd](#under-systemd).
 - The daemon exits when the target exits. For a service that restarts often,
   supervise the recorder and restart it with the new process ID.
