@@ -185,10 +185,10 @@ root daemon's output.
 caps are checked after writing an incident and are **soft ceilings**. When the
 directory is over either cap, the oldest bundles by recorded wall-clock time
 are removed first and the incident that just triggered is never removed.
-Rotation only deletes bundles it can prove it owns. Legacy bundles and unrelated files are counted but not
-deleted; an oversized incident, unreadable entry, interrupted bundle, or
-rotation failure can also leave the directory over the cap. The recorder warns
-when the size cannot be fully verified.
+Rotation only deletes bundles it can prove it owns. Legacy bundles and
+unrelated files are counted but not deleted; an oversized incident, unreadable
+entry, interrupted bundle, or rotation failure can also leave the directory
+over the cap. The recorder warns when the size cannot be fully verified.
 
 ### Upgrading existing installations
 
