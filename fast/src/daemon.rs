@@ -209,6 +209,20 @@ impl RingEntry {
 /// contains the triggering interval and the history that led up to it, but not
 /// the intervals that follow. That is deliberate: the whole point of the
 /// window is the part before the trigger.
+/// The stamp a new bundle is named with.
+///
+/// Wall-clock time keeps the directory listing a timeline across runs: a
+/// `--restore false` run restarts `entry.at` at zero, so an elapsed stamp
+/// would sort its newest bundles before older ones and make restore and
+/// rotation treat them as the oldest. The elapsed stamp remains the fallback
+/// when the wall clock cannot be read.
+fn bundle_stamp(entry: &RingEntry) -> String {
+    match crate::utc::now_unix_millis() {
+        Some(unix_ms) => contract::wall_stamp(unix_ms),
+        None => stamp(entry.at),
+    }
+}
+
 fn write_incident(
     ring: &Ring,
     entry: RingEntry,
@@ -217,7 +231,7 @@ fn write_incident(
     slow: &SlowSamples,
 ) -> Result<IncidentWrite> {
     let output = storage::Output::open(&args.output)?;
-    let directory = output.create(&stamp(entry.at))?;
+    let directory = output.create(&bundle_stamp(&entry))?;
     write_incident_documents(&directory, ring, &entry, triggers, args, slow)?;
     let rotation_error = match output.rotate(
         args.max_disk_bytes,
@@ -2996,6 +3010,23 @@ mod tests {
     }
 
     #[test]
+    fn wall_clock_names_sort_after_elapsed_names_and_by_write_time() {
+        // Legacy elapsed-timeline names stay valid and sort before wall-clock
+        // names, so an upgrade does not put new bundles behind old ones.
+        let legacy = stamp(Duration::from_secs(1000));
+        let earlier = contract::wall_stamp(1_766_000_000_000);
+        let later = contract::wall_stamp(1_766_000_000_001);
+        assert!(legacy < earlier, "{legacy} < {earlier}");
+        assert!(earlier < later, "{earlier} < {later}");
+        for name in [&legacy, &earlier, &later] {
+            assert!(
+                contract::valid_bundle_name(&format!("incident-{name}")),
+                "{name} must stay a valid bundle name"
+            );
+        }
+    }
+
+    #[test]
     fn a_bundle_carries_a_bounded_number_of_intervals() {
         // A bundle whose size grew with --window could not be bounded by
         // --max-disk-bytes, because the one incident that is never deleted
@@ -3184,6 +3215,109 @@ mod tests {
     }
 
     #[test]
+    fn restore_picks_the_newest_bundle_after_a_restore_false_run() {
+        // A previous run reached a 1000s elapsed timeline; a run started with
+        // `--restore false` begins again at 10s. The newer bundle is the one
+        // written last, not the one whose elapsed stamp is largest.
+        let dir = temp_dir("restore_after_restore_false");
+        let args = default_args(&dir);
+        let triggers = Triggers::from_args(&args);
+        let slow = SlowSamples {
+            sched_us: vec![],
+            io_us: vec![],
+        };
+        let mut old_ring = Ring::new(Duration::from_secs(60), Duration::from_secs(1));
+        old_ring.push(RingEntry {
+            at: Duration::from_secs(1000),
+            ..RingEntry::default()
+        });
+        write_incident(
+            &old_ring,
+            RingEntry {
+                at: Duration::from_secs(1000),
+                ..RingEntry::default()
+            },
+            &triggers,
+            &args,
+            &slow,
+        )
+        .expect("write old bundle");
+        let mut new_ring = Ring::new(Duration::from_secs(60), Duration::from_secs(1));
+        new_ring.push(RingEntry {
+            at: Duration::from_secs(10),
+            ..RingEntry::default()
+        });
+        write_incident(
+            &new_ring,
+            RingEntry {
+                at: Duration::from_secs(10),
+                ..RingEntry::default()
+            },
+            &triggers,
+            &args,
+            &slow,
+        )
+        .expect("write new bundle");
+
+        let restored = restore_ring(&dir, Duration::from_secs(60));
+        assert_eq!(
+            restored.previous_at,
+            Duration::from_secs(10),
+            "restore must read the newest written bundle, not the largest elapsed name"
+        );
+        assert_eq!(restored.entries.len(), 1);
+        assert_eq!(restored.entries[0].at, Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_keeps_the_newest_run_after_a_restore_false_run() {
+        let dir = temp_dir("rotation_after_restore_false");
+        let mut args = default_args(&dir);
+        args.max_incidents = Some(2);
+        let triggers = Triggers::from_args(&args);
+        let slow = SlowSamples {
+            sched_us: vec![],
+            io_us: vec![],
+        };
+        let ring = Ring::new(Duration::from_secs(60), Duration::from_secs(1));
+        // Previous run: 1000s elapsed timeline.
+        write_incident(
+            &ring,
+            RingEntry {
+                at: Duration::from_secs(1000),
+                ..RingEntry::default()
+            },
+            &triggers,
+            &args,
+            &slow,
+        )
+        .expect("write old bundle");
+        // A `--restore false` run restarts at 10s and writes two bundles.
+        for second in [10, 20] {
+            write_incident(
+                &ring,
+                RingEntry {
+                    at: Duration::from_secs(second),
+                    ..RingEntry::default()
+                },
+                &triggers,
+                &args,
+                &slow,
+            )
+            .expect("write new bundle");
+        }
+
+        let kept = bundle_elapsed_times(&dir);
+        assert_eq!(
+            kept,
+            vec![10.0, 20.0],
+            "the old 1000s bundle is the oldest and is removed first"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rotation_drops_the_oldest_bundles_until_the_directory_fits() {
         // The acceptance criterion: the directory is brought back under its cap
         // by dropping the oldest bundles. The cap is set here rather than left
@@ -3222,22 +3356,9 @@ mod tests {
             totals[3], totals[2],
             "the total stops growing rather than tracking the incident count: {totals:?}"
         );
-        let names = bundle_names(&dir);
-        // The stamp is a padded millisecond count, so the check has to match
-        // the whole name rather than a fragment: "4s" is not a substring of
-        // "000000004000s", which is the point of the padded form.
-        assert!(
-            names
-                .iter()
-                .any(|name| name.ends_with(&stamp(Duration::from_secs(4)))),
-            "the newest is kept: {names:?}"
-        );
-        assert!(
-            !names
-                .iter()
-                .any(|name| name.ends_with(&stamp(Duration::from_secs(1)))),
-            "the oldest is dropped: {names:?}"
-        );
+        let kept = bundle_elapsed_times(&dir);
+        assert!(kept.contains(&4.0), "the newest is kept: {kept:?}");
+        assert!(!kept.contains(&1.0), "the oldest is dropped: {kept:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3263,8 +3384,9 @@ mod tests {
 
         let names = bundle_names(&dir);
         assert_eq!(names.len(), 1, "the incident survives: {names:?}");
-        assert!(
-            names[0].ends_with(&stamp(Duration::from_secs(2))),
+        assert_eq!(
+            bundle_elapsed_times(&dir),
+            vec![2.0],
             "and it is the one just written: {names:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -3287,6 +3409,19 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
         size
+    }
+
+    /// The elapsed trigger times recorded by the bundles under a directory.
+    fn bundle_elapsed_times(dir: &std::path::Path) -> Vec<f64> {
+        let mut times: Vec<f64> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter_map(|entry| std::fs::read(entry.path().join("manifest.json")).ok())
+            .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .filter_map(|manifest| manifest["interval"]["at_s"].as_f64())
+            .collect();
+        times.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+        times
     }
 
     /// The bundle directory names under an output directory, sorted.

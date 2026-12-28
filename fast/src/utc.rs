@@ -52,6 +52,17 @@ pub(crate) fn now_unix_seconds() -> Option<f64> {
         .map(|elapsed| elapsed.as_secs_f64())
 }
 
+/// The current wall clock as Unix milliseconds, when the clock is readable.
+///
+/// Bundle names use this rather than the elapsed timeline so a run that
+/// starts its elapsed clock again still writes names after older bundles.
+pub(crate) fn now_unix_millis() -> Option<u128> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_millis())
+}
+
 /// Howard Hinnant's `civil_from_days`: proleptic Gregorian date for a day
 /// count relative to 1970-01-01.
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
