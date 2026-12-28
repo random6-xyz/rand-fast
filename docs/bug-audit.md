@@ -843,6 +843,32 @@ I/O wait as `disk I/O` instead of collapsing both into the last one
 (`offcpu::tests::refining_a_mixed_stack_without_a_named_frame_keeps_each_coarse_bucket`).
 The stack's single displayed reason is the refined reason with the most time.
 
+### 25. `fast memory` reported the window's peak swap as the swap in use
+
+**Site:** `fast/src/memory.rs` (`print_report`, `Rates::swap_kb`),
+`fast/src/json_payloads.rs` (`MemoryJson::swap_bytes`, `memory_json`).
+
+`Rates::swap_kb` is `max(first.swap_kb, last.swap_kb)`, the high-water mark
+that `Rates::swap_delta_kb` subtracts the window baseline from. Both reports
+published it as the current usage: the JSON field is documented as "Swap in use
+at the end of the window" and the text row says "swap used". A window that
+started with 8 MiB of swap resident and freed it reported 8192 KiB in use when
+2048 KiB was left, and the JSON carried 8388608 bytes.
+
+**Reproduction:**
+`json_payloads::tests::memory_json_reports_swap_in_use_at_the_end_not_the_window_peak`
+(`swap_kb: 8192` as the window maximum, `last.swap_kb: 2048`) fails before the
+change with `left: 8388608, right: 2097152`, and
+`memory::tests::swap_row_reports_the_end_reading_not_the_window_peak` prints
+"swap used: 8192 KiB" for the same window. Both pass after it.
+
+**Fix:** `memory_json` emits `last.swap_kb * 1024`, and the text row prints
+`last.swap_kb`. The maximum stays only where it is input, in
+`swap_delta_kb`, so the verdict and the growth signal the scoring reads are
+unchanged; `Rates::swap_kb`'s comment now says so, because the name invites
+exactly this mistake. No field was added or renamed, so the JSON document stays
+v2-compatible.
+
 ## Not reproduced
 
 ### 22. Daemon restore and rotation accounting

@@ -51,6 +51,10 @@ amount resident. A host that was already using swap before the run is not
 reported as leaning on it during the run, which is why `data.measured`
 carries `swap_start_kb` (the baseline taken when collection started) beside
 `swap_kb` (the value at the end) and why the text report prints both numbers.
+`fast memory` publishes the swap in use at the *end* of the window, as
+`swap_bytes` and as the `swap used` row; the window's highest reading feeds
+only the growth signal the verdict is built from, so a window that freed swap
+reports what is left instead of the high-water mark it passed through.
 Fault rates are window rates as well: `diagnose` reads
 `/proc/<pid>/stat` before collection starts beside `swap_start_kb` and
 differences the counters with `ProcFaults::delta`. If either read fails,
