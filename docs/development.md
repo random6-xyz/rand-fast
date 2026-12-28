@@ -22,7 +22,10 @@ cargo build --release
 
 The build produces `target/release/fast`, `target/release/sched-workload`, and
 `target/release/fast-workload`. Release packaging also requires `cargo-about`
-0.9.2 to generate third-party license notices.
+0.9.2 to generate third-party license notices. `tools/package-release.sh` packs
+the binary, the systemd unit, the README, both license files and the
+third-party notices; the guides are not in the archive, so the packaged README
+links them as repository URLs pinned to the release tag.
 
 ## Verification
 
@@ -51,6 +54,9 @@ The build produces `target/release/fast`, `target/release/sched-workload`, and
 15. `tools/test-systemd-unit.sh`: the systemd unit's capability bounding set,
     the install path its `ExecStart` names, and what the operations guide
     tells the operator about both
+16. `tools/test-package-release.sh`: the release archive carries every file the
+    packaged README links to, and a guide the archive does not ship is linked
+    as a repository URL pinned to the release tag
 
 The gate succeeds only when the script exits zero. The eBPF verifier and real
 kernel behavior require the separate QEMU gate below; a host-only gate is not a
