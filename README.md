@@ -50,7 +50,10 @@ tar -xzf "$ARCHIVE"
 cd "rand-fast-${VERSION}"
 ```
 
-The archive unpacks the `fast` executable and a copy of the systemd unit.
+The archive unpacks the `fast` executable, a copy of the systemd unit
+(`rand-fast@.service`), this README, both license files and the third-party
+license notices. It carries no other guides, so in an extracted archive the
+documentation links in this file point at the repository at that release tag.
 Neither the archive nor a build from source puts the binary on the search
 path, so install it where the unit and the commands below expect it:
 
