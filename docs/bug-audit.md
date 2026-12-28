@@ -813,6 +813,36 @@ unavailable with the reason, no attribution, no retransmission count, the
 startup warning naming `--trigger-retrans`, the other collectors unaffected)
 and two troubleshooting entries for the refusal and for 203/EXEC.
 
+### 24. Off-CPU wait-reason totals double-counted when one stack carried two coarse reasons
+
+**Site:** `fast/src/offcpu.rs` (`WaitStack`, `record_with`,
+`refine_stack_reason`, `refine_reasons`).
+
+`record_with` incremented `by_reason` for every event but kept only the
+last coarse reason on the stack. `refine_stack_reason` then subtracted the
+stack's whole sample count and total time from that one bucket and added it
+to the refined bucket. A stack that saw both an interruptible
+(`OFFCPU_REASON_WAIT`) and an uninterruptible (`OFFCPU_REASON_IO`) wait, or
+several failed stack captures under the same negative id, left the earlier
+bucket behind. The reason totals then exceeded `total_ns()` and the reported
+shares could exceed 100%. Both `fast off-cpu` and `fast diagnose` run
+`refine_reasons`, so both could publish the inflated totals.
+
+**Reproduction:**
+`offcpu::tests::audit_refining_a_stack_with_mixed_coarse_reasons_keeps_reason_totals_equal_to_the_total`
+(1000 ns `WAIT` and 2000 ns `IO` on stack 7, refined to futex) reported
+`Futex 3000 + Wait 1000 = 4000` against a total of 3000 before the change and
+passes after it.
+
+**Fix:** `WaitStack` keeps its own coarse-reason buckets. Refining a stack
+moves each bucket from the coarse reason it was counted under to its refined
+reason, so every wait is subtracted from exactly where it was added and the
+reason totals always sum to `total_ns()`. The frames are applied per coarse
+bucket, so an unresolved stack keeps an interruptible wait as `sleep` and an
+I/O wait as `disk I/O` instead of collapsing both into the last one
+(`offcpu::tests::refining_a_mixed_stack_without_a_named_frame_keeps_each_coarse_bucket`).
+The stack's single displayed reason is the refined reason with the most time.
+
 ## Not reproduced
 
 ### 22. Daemon restore and rotation accounting
