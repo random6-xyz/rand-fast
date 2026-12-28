@@ -205,23 +205,34 @@ impl IoStats {
     /// The `SLOW_TABLE_ROWS` slowest completions over the threshold, longest
     /// first, as (thread, sectors, latency in nanoseconds).
     pub fn slow_top(&self) -> Vec<(u32, u32, u64)> {
-        self.slow_top
-            .iter()
-            .map(|entry| {
-                let entry = &entry.0;
-                (entry.event.tid, entry.event.sectors, entry.latency_ns)
-            })
+        self.slow_rows()
+            .into_iter()
+            .map(|entry| (entry.event.tid, entry.event.sectors, entry.latency_ns))
             .collect()
     }
 
     /// Slow-I/O table rows, slowest first.
     fn slow_table(&self) -> Vec<SlowEntry> {
+        self.slow_rows()
+    }
+
+    /// The retained slow rows in publication order: longest latency first, then
+    /// by thread, sectors, and device so equal latencies come out the same way
+    /// in the text table and the JSON payload. Iterating the heap itself yields
+    /// heap order, which is not sorted.
+    fn slow_rows(&self) -> Vec<SlowEntry> {
         let mut rows: Vec<_> = self
             .slow_top
             .iter()
             .map(|std::cmp::Reverse(entry)| *entry)
             .collect();
-        rows.sort_by_key(|entry| std::cmp::Reverse(entry.latency_ns));
+        rows.sort_by(|a, b| {
+            b.latency_ns
+                .cmp(&a.latency_ns)
+                .then(a.event.tid.cmp(&b.event.tid))
+                .then(a.event.sectors.cmp(&b.event.sectors))
+                .then(a.event.dev.cmp(&b.event.dev))
+        });
         rows
     }
 
@@ -648,6 +659,21 @@ mod tests {
         // The slowest (21 ms) first, truncated before the fastest (6 ms).
         assert_eq!(rows[0].latency_ns, 21_000_000);
         assert_eq!(rows[SLOW_TABLE_ROWS - 1].latency_ns, 6_000_000);
+    }
+
+    #[test]
+    fn slow_top_is_longest_first() {
+        let mut s = IoStats::new(1_000_000);
+        // Recorded in ascending order: heap order would hand them back as-is.
+        s.record(io_event(5, 0x0801, 0, 8));
+        s.record(io_event(10, 0x0801, 0, 8));
+        s.record(io_event(15, 0x0801, 0, 8));
+
+        let latencies: Vec<u64> = s.slow_top().into_iter().map(|(_, _, ns)| ns).collect();
+        assert_eq!(latencies, vec![15_000_000, 10_000_000, 5_000_000]);
+        // The text table publishes the same order.
+        let table: Vec<u64> = s.slow_table().into_iter().map(|r| r.latency_ns).collect();
+        assert_eq!(table, latencies);
     }
 
     #[test]

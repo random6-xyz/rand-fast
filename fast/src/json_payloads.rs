@@ -1083,6 +1083,33 @@ mod tests {
     }
 
     #[test]
+    fn io_json_slowest_is_longest_first() {
+        let mut stats = crate::io::IoStats::new(1_000_000);
+        // Recorded shortest first, so an unsorted heap read would publish them
+        // in insertion order rather than the documented longest-first order.
+        for latency_ms in [5u64, 10, 15] {
+            crate::runtime::EventHandler::on_event(
+                &mut stats,
+                fast_common::IoEvent {
+                    latency_ns: latency_ms * 1_000_000,
+                    tid: 42,
+                    dev: 0x0801,
+                    sectors: 8,
+                    op: 0,
+                },
+            );
+        }
+        let value = value_of(&io_json(&stats, Some(0), Some(0)));
+        let slowest: Vec<u64> = value["slowest"]
+            .as_array()
+            .expect("slowest must be an array")
+            .iter()
+            .map(|row| row["latency_us"].as_u64().expect("latency_us"))
+            .collect();
+        assert_eq!(slowest, vec![15_000, 10_000, 5_000]);
+    }
+
+    #[test]
     fn every_payload_serializes() {
         // A payload that cannot serialize would make --format json fail at
         // runtime, which is the worst place to find out.
