@@ -23,9 +23,12 @@ cargo build --release
 The build produces `target/release/fast`, `target/release/sched-workload`, and
 `target/release/fast-workload`. Release packaging also requires `cargo-about`
 0.9.2 to generate third-party license notices. `tools/package-release.sh` packs
-the binary, the systemd unit, the README, both license files and the
-third-party notices; the guides are not in the archive, so the packaged README
-links them as repository URLs pinned to the release tag.
+the binary, the systemd unit, the README, the three guides it links to
+(`docs/reference.md`, `docs/operations.md`, `docs/development.md`), both license
+files and the third-party notices. A relative link in a packaged document whose
+target the archive does not carry, such as `../fast/src/scoring.rs` or a guide
+outside that set, is rewritten to the repository at the release tag, so an
+extracted archive is readable offline and no packaged link is dead.
 
 ## Verification
 
@@ -54,9 +57,10 @@ links them as repository URLs pinned to the release tag.
 15. `tools/test-systemd-unit.sh`: the systemd unit's capability bounding set,
     the install path its `ExecStart` names, and what the operations guide
     tells the operator about both
-16. `tools/test-package-release.sh`: the release archive carries every file the
-    packaged README links to, and a guide the archive does not ship is linked
-    as a repository URL pinned to the release tag
+16. `tools/test-package-release.sh`: the release archive carries the guides the
+    README links to, every link in a packaged document resolves inside the
+    archive or to a repository URL pinned to the release tag, and a source
+    link that points outside the shipped set is rewritten that way
 
 The gate succeeds only when the script exits zero. The eBPF verifier and real
 kernel behavior require the separate QEMU gate below; a host-only gate is not a

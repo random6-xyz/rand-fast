@@ -44,40 +44,64 @@ install -m 0755 "$ROOT/target/$TARGET/release/fast" "$PACKAGE_DIR/fast"
 # The systemd unit ships next to the binary so the documented install step
 # works from an extracted archive, not only from a checkout.
 install -m 0644 "$ROOT/contrib/systemd/rand-fast@.service" "$PACKAGE_DIR/rand-fast@.service"
-install -m 0644 "$ROOT/LICENSE-APACHE" "$ROOT/LICENSE-MIT" \
+install -m 0644 "$ROOT/README.md" "$ROOT/LICENSE-APACHE" "$ROOT/LICENSE-MIT" \
     "$ASSET_DIR/THIRD-PARTY-LICENSES.md" "$PACKAGE_DIR/"
-# The guides are not shipped, so a relative documentation link in the packaged
-# README would point at a file the archive does not carry. Every relative link
-# whose target is not in the package is rewritten to the repository at this
-# tag; a link to a file the archive does carry stays relative.
-python3 - "$ROOT/README.md" "$PACKAGE_DIR/README.md" "$PACKAGE_DIR" "$REPO_URL" "$TAG" <<'PY'
+# The archive carries the three guides the README links to, so an operator on an
+# offline host can read the documentation without network access. A relative
+# link in a packaged document stays relative when its target is in the package
+# and is rewritten to the repository at this tag otherwise (a source file, or a
+# guide outside the shipped set), so no packaged link is dead.
+install -d "$PACKAGE_DIR/docs"
+for guide in reference.md operations.md development.md; do
+    install -m 0644 "$ROOT/docs/$guide" "$PACKAGE_DIR/docs/$guide"
+done
+python3 - "$PACKAGE_DIR" "$REPO_URL" "$TAG" <<'PY'
 import os
+import posixpath
 import re
 import sys
 
-source, dest, package_dir, repo_url, tag = sys.argv[1:6]
+package_dir, repo_url, tag = sys.argv[1:4]
 LINK = re.compile(r'\]\(([^()\s]+)\)')
+# Documents the archive carries, as repository-relative paths. The package
+# mirrors the repository layout for these files, so a target resolved inside
+# the package is also its repository-relative path.
+SHIPPED = (
+    'README.md',
+    'docs/reference.md',
+    'docs/operations.md',
+    'docs/development.md',
+)
 
 
-def rewrite(match):
-    target = match.group(1)
+def rewrite_target(target, base):
     if re.match(r'^[A-Za-z][A-Za-z0-9+.-]*:', target) or target.startswith(('#', '/')):
-        return match.group(0)
+        return target
     path, _, fragment = target.partition('#')
-    if not path or os.path.exists(os.path.join(package_dir, path)):
-        return match.group(0)
-    url = f'{repo_url}/blob/{tag}/{path}'
+    if not path:
+        return target
+    resolved = posixpath.normpath(posixpath.join(base, path))
+    if not resolved.startswith('..') and os.path.exists(os.path.join(package_dir, resolved)):
+        return target
+    url = f'{repo_url}/blob/{tag}/{resolved}'
     if fragment:
         url = f'{url}#{fragment}'
-    return f']({url})'
+    return url
 
 
-with open(source, encoding='utf-8') as handle:
-    text = handle.read()
-with open(dest, 'w', encoding='utf-8') as handle:
-    handle.write(LINK.sub(rewrite, text))
+for relative in SHIPPED:
+    path = os.path.join(package_dir, relative)
+    base = posixpath.dirname(relative)
+    with open(path, encoding='utf-8') as handle:
+        text = handle.read()
+    rewritten = LINK.sub(
+        lambda match: f']({rewrite_target(match.group(1), base)})', text
+    )
+    if rewritten != text:
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write(rewritten)
 PY
-chmod 0644 "$PACKAGE_DIR/README.md"
+chmod 0644 "$PACKAGE_DIR/README.md" "$PACKAGE_DIR"/docs/*.md
 "$PACKAGE_DIR/fast" --help >/dev/null
 
 tar -C "$ASSET_DIR" -czf "$ASSET_DIR/$ARCHIVE_NAME" "$PACKAGE_NAME"

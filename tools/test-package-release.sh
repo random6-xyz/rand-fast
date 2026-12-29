@@ -2,11 +2,13 @@
 # Host-side check for the release archive's README and contents.
 #
 # The packaging script needs cargo, cargo-about and a release build, so the
-# gate stubs all three: it assembles the archive from the real README, licenses
-# and systemd unit, unpacks it, and then requires that every relative link the
-# packaged README still carries resolves to a file in the archive. A guide the
-# archive does not ship has to be linked as a repository URL pinned to the
-# release tag, so a reader of an extracted archive never follows a dead link.
+# gate stubs all three: it assembles the archive from the real README, guides,
+# licenses and systemd unit, unpacks it, and then requires that every relative
+# link in every packaged document resolves to a file in the archive, and that a
+# link whose target the archive does not carry (a source file, or a guide
+# outside the shipped set) is a repository URL pinned to the release tag. A
+# reader of an extracted archive has to reach the documentation it ships
+# without the network, and must never follow a dead link.
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -96,7 +98,8 @@ fi
 # --- what the archive carries -----------------------------------------------
 
 for entry in fast rand-fast@.service README.md LICENSE-MIT LICENSE-APACHE \
-    THIRD-PARTY-LICENSES.md; do
+    THIRD-PARTY-LICENSES.md docs/reference.md docs/operations.md \
+    docs/development.md; do
     [ -f "$PKG/$entry" ] || fail "the archive does not carry $entry"
 done
 
@@ -104,17 +107,26 @@ done
 grep -Fq 'rand-fast@.service' "$PKG/README.md" 2>/dev/null \
     || fail "the packaged README does not name rand-fast@.service"
 
-# --- what the packaged README links to --------------------------------------
+# --- what the packaged documents link to ------------------------------------
 
-if ! python3 - "$ROOT/README.md" "$PKG/README.md" "$PKG" "$TAG" <<'PY'
+if ! python3 - "$ROOT" "$PKG" "$TAG" <<'PY'
+import glob
 import os
+import posixpath
 import re
 import sys
 
-source_readme, packaged_readme, package_dir, tag = sys.argv[1:5]
+root, package_dir, tag = sys.argv[1:4]
 repo_url = "https://github.com/random6-xyz/rand-fast"
 LINK = re.compile(r"\]\(([^()\s]+)\)")
 EXTERNAL = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+# Documents the archive ships, as repository-relative paths.
+SHIPPED = [
+    "README.md",
+    "docs/reference.md",
+    "docs/operations.md",
+    "docs/development.md",
+]
 
 failures = []
 
@@ -131,27 +143,60 @@ def links(path):
         return LINK.findall(handle.read())
 
 
-def shipped(target):
+def packaged_documents():
+    return ["README.md"] + sorted(
+        os.path.relpath(path, package_dir)
+        for path in glob.glob(os.path.join(package_dir, "docs", "*.md"))
+    )
+
+
+def resolve(document, target):
     path = target.partition("#")[0]
-    return bool(path) and os.path.exists(os.path.join(package_dir, path))
+    return posixpath.normpath(posixpath.join(posixpath.dirname(document), path))
 
 
-packaged = links(packaged_readme)
-if not packaged:
+def in_package(relative):
+    return not relative.startswith("..") and os.path.exists(
+        os.path.join(package_dir, relative)
+    )
+
+
+# Every packaged document has to stand on its own: a relative link resolves
+# inside the extracted archive, or it is not a relative link at all.
+if not links(os.path.join(package_dir, "README.md")):
     fail("the packaged README links to nothing")
 
-for target in packaged:
-    if EXTERNAL.match(target) or target.startswith("#"):
-        continue
-    if not shipped(target):
-        fail(f"the packaged README links to {target}, which the archive does not carry")
+for document in packaged_documents():
+    for target in links(os.path.join(package_dir, document)):
+        if EXTERNAL.match(target) or target.startswith("#"):
+            continue
+        if not in_package(resolve(document, target)):
+            fail(
+                f"the packaged {document} links to {target}, "
+                "which the archive does not carry"
+            )
 
-for target in links(source_readme):
-    if EXTERNAL.match(target) or target.startswith("#") or shipped(target):
-        continue
-    expected = f"{repo_url}/blob/{tag}/{target}"
-    if expected not in packaged:
-        fail(f"the packaged README does not link {target} as {expected}")
+# A link whose target the archive carries stays relative, so an offline reader
+# follows it; a link to anything else is the repository at this release tag.
+for document in SHIPPED:
+    packaged = links(os.path.join(package_dir, document))
+    for target in links(os.path.join(root, document)):
+        if EXTERNAL.match(target) or target.startswith("#"):
+            continue
+        relative = resolve(document, target)
+        if in_package(relative):
+            if target not in packaged:
+                fail(
+                    f"the packaged {document} does not keep {target} relative, "
+                    f"although the archive carries {relative}"
+                )
+            continue
+        _, _, fragment = target.partition("#")
+        expected = f"{repo_url}/blob/{tag}/{relative}"
+        if fragment:
+            expected = f"{expected}#{fragment}"
+        if expected not in packaged:
+            fail(f"the packaged {document} does not link {target} as {expected}")
 
 raise SystemExit(1 if failures else 0)
 PY
@@ -159,8 +204,9 @@ then
     FAILURES=$((FAILURES + 1))
 fi
 
+
 if [ "$FAILURES" -ne 0 ]; then
     echo "test-package-release: $FAILURES failure(s)" >&2
     exit 1
 fi
-echo "test-package-release: archive contents and packaged README links agree"
+echo "test-package-release: archive contents and packaged documentation links agree"
