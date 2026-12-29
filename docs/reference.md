@@ -355,7 +355,11 @@ Unavailable measurements in v2 can be `null`; do not interpret `null` as zero:
   itself on the scale of one logical CPU. Its run-wide peak includes the
   first collection interval but excludes one-time setup (including eBPF load,
   attach, and perf-reader initialization). CPU and elapsed time are measured
-  between the same accounting samples, independently of restored history.
+  between the same accounting samples, independently of restored history:
+  `ran_s` is this run's elapsed collection time and `interval_s` is the
+  configured `--interval`, so neither is inferred from ring timestamps that
+  restored history can stretch. `intervals_detail` lists the most recent ten
+  intervals, oldest first.
 
 Incident reader documents use v3 and do not follow the report envelope: they
 describe a directory or a bundle, not a process run. Like every other command's
