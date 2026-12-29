@@ -229,11 +229,11 @@ pub struct DaemonJson {
     pub tcp_available: bool,
     /// Why it was not, when it was not.
     pub tcp_reason: Option<String>,
-    /// How long the recorder ran, in seconds.
+    /// How long this run collected, in seconds, excluding restored history.
     pub ran_s: f64,
     /// The rolling window the ring covers, in seconds.
     pub window_s: f64,
-    /// How often an interval was recorded, in seconds.
+    /// The configured recording interval, in seconds.
     pub interval_s: f64,
     /// Entries the ring holds at most.
     pub ring_entries: usize,
@@ -278,6 +278,8 @@ pub struct DaemonJson {
 #[allow(clippy::too_many_arguments)]
 pub fn daemon_json(
     ring: &crate::daemon::Ring,
+    interval: Duration,
+    elapsed: Duration,
     peak_cpu_pct: f64,
     peak_memory_bytes: u64,
     fixed_memory_bytes: u64,
@@ -292,21 +294,20 @@ pub fn daemon_json(
     output_dir: &str,
 ) -> DaemonJson {
     let window = ring.window();
-    let entry = ring.entries().next();
     let latest = ring.entries().next_back();
-    let interval = entry.map_or(Duration::from_secs(1), |e| {
-        e.at.checked_sub(Duration::ZERO)
-            .map_or(Duration::from_secs(1), |_| {
-                ring.entries()
-                    .nth(1)
-                    .map(|next| next.at.saturating_sub(e.at))
-                    .unwrap_or(Duration::from_secs(1))
-            })
-    });
+    // The most recent ten intervals, oldest first, matching the field's
+    // documentation and the ring's own order.
+    let mut intervals_detail: Vec<serde_json::Value> = ring
+        .entries()
+        .rev()
+        .take(10)
+        .map(|entry| entry.to_json())
+        .collect();
+    intervals_detail.reverse();
     DaemonJson {
         tcp_available: latest.is_some_and(|entry| entry.tcp_available),
         tcp_reason: latest.and_then(|entry| entry.tcp_reason.clone()),
-        ran_s: ring.entries().last().map_or(0.0, |e| e.at.as_secs_f64()),
+        ran_s: elapsed.as_secs_f64(),
         window_s: window.as_secs_f64(),
         interval_s: interval.as_secs_f64(),
         ring_entries: ring.max_entries(),
@@ -327,12 +328,7 @@ pub fn daemon_json(
         incidents_throttled,
         incident_writes_disabled,
         measurement_semantics: crate::daemon::MEASUREMENT_SEMANTICS,
-        intervals_detail: ring
-            .entries()
-            .rev()
-            .take(10)
-            .map(|entry| entry.to_json())
-            .collect(),
+        intervals_detail,
     }
 }
 

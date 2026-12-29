@@ -1262,6 +1262,8 @@ pub fn run(args: DaemonArgs) -> Result<()> {
                 summary.process_exited,
                 crate::json_payloads::daemon_json(
                     &state.ring,
+                    interval,
+                    summary.elapsed,
                     peak_cpu_pct,
                     peak_memory_bytes,
                     after_object_rss,
@@ -1660,6 +1662,22 @@ fn interval_cpu_percent(
     Some(ticks as f64 / hz as f64 / elapsed * 100.0)
 }
 
+/// The text report's memory line.
+///
+/// The fixed cost is the whole program footprint read before the object is
+/// loaded plus the loader's own growth, which is exactly after_object_rss.
+/// That is the same figure the JSON report subtracts from the peak, so the
+/// fixed cost plus the recording cost adds up to the peak.
+fn memory_summary_line(peak_memory_bytes: u64, baseline_rss: u64, after_object_rss: u64) -> String {
+    format!(
+        "  memory: {} KiB peak, {} KiB of it a fixed cost ({} KiB program, {} KiB eBPF loader)",
+        peak_memory_bytes / 1024,
+        after_object_rss / 1024,
+        baseline_rss / 1024,
+        (after_object_rss.saturating_sub(baseline_rss)) / 1024
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn print_summary(
     name: &str,
@@ -1718,11 +1736,8 @@ fn print_summary(
     // the baseline is something the recorder chose to spend.
     let recording_bytes = peak_memory_bytes.saturating_sub(after_object_rss);
     println!(
-        "  memory: {} KiB peak, {} KiB of it a fixed cost ({} KiB program, {} KiB eBPF loader)",
-        peak_memory_bytes / 1024,
-        (after_object_rss.saturating_sub(baseline_rss)) / 1024,
-        baseline_rss / 1024,
-        (after_object_rss.saturating_sub(baseline_rss)) / 1024
+        "{}",
+        memory_summary_line(peak_memory_bytes, baseline_rss, after_object_rss)
     );
     // Broken down by stage, because "15 MB" is not a number anyone can act on
     // while "the object load costs this much" is.
@@ -2082,6 +2097,8 @@ mod tests {
             false,
             crate::json_payloads::daemon_json(
                 &ring,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
                 0.0,
                 0,
                 0,
@@ -3949,6 +3966,8 @@ mod audit_tests {
 
         let report = serde_json::to_value(crate::json_payloads::daemon_json(
             &state.ring,
+            args.interval,
+            Duration::from_secs(1),
             0.0,
             0,
             0,
@@ -4020,6 +4039,8 @@ mod daemon_json_tests {
     ) -> Value {
         serde_json::to_value(crate::json_payloads::daemon_json(
             ring,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
             0.0,
             peak_memory_bytes,
             fixed_memory_bytes,
@@ -4263,6 +4284,8 @@ mod first_interval_tests {
         assert_eq!(state.ring.entries().count(), 2);
         let document = serde_json::to_value(crate::json_payloads::daemon_json(
             &state.ring,
+            args.interval,
+            Duration::from_secs(2),
             state.peak_cpu_pct,
             state.peak_memory_bytes,
             0,
@@ -4286,7 +4309,14 @@ mod first_interval_tests {
             document["intervals_detail"].as_array().unwrap().len(),
             state.ring.entries().count()
         );
-        assert!(document["intervals_detail"][1]["cpu_percent"].is_null());
+        assert!(
+            document["intervals_detail"][0]["cpu_percent"].is_null(),
+            "the first recorded interval is oldest and carries no CPU usage"
+        );
+        assert!(
+            !document["intervals_detail"][1]["cpu_percent"].is_null(),
+            "the second interval is newer and measured"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -4311,6 +4341,8 @@ mod ring_window_tests {
         let ring = Ring::new(Duration::from_secs(1), Duration::from_micros(100));
         let report = serde_json::to_value(crate::json_payloads::daemon_json(
             &ring,
+            Duration::from_secs(1),
+            Duration::ZERO,
             0.0,
             0,
             0,
@@ -4346,5 +4378,113 @@ mod ring_window_tests {
         let ring = Ring::new(Duration::from_secs(60), Duration::from_millis(1));
         assert_eq!(ring.max_entries(), 60_000);
         assert_eq!(ring.window(), Duration::from_secs(60));
+    }
+}
+
+/// Regression tests for issue #154: the daemon report's figures describe the
+/// run that produced them.
+#[cfg(test)]
+mod audit_findings {
+    use super::*;
+
+    fn daemon_report(ring: &Ring, interval: Duration, elapsed: Duration) -> Value {
+        serde_json::to_value(crate::json_payloads::daemon_json(
+            ring,
+            interval,
+            elapsed,
+            0.0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            Duration::from_secs(60),
+            0,
+            false,
+            "/var/lib/rand-fast/incidents",
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn audit_daemon_text_report_fixed_cost_includes_the_program_footprint() {
+        let baseline = 3400 * 1024;
+        let after_object = 15000 * 1024;
+        let peak = 20000 * 1024;
+        let line = memory_summary_line(peak, baseline, after_object);
+        assert_eq!(
+            line,
+            "  memory: 20000 KiB peak, 15000 KiB of it a fixed cost \
+             (3400 KiB program, 11600 KiB eBPF loader)"
+        );
+        // The fixed cost plus the recording cost is the peak, so the three
+        // figures on the line agree with each other.
+        let fixed_kib = after_object / 1024;
+        let recording_kib = peak / 1024 - after_object / 1024;
+        assert_eq!(fixed_kib + recording_kib, peak / 1024);
+    }
+
+    #[test]
+    fn audit_daemon_json_interval_s_reports_the_configured_interval_with_one_entry() {
+        let mut ring = Ring::new(Duration::from_secs(60), Duration::from_secs(5));
+        ring.push(RingEntry {
+            at: Duration::from_secs(5),
+            ..RingEntry::default()
+        });
+        let document = daemon_report(&ring, Duration::from_secs(5), Duration::from_secs(5));
+        assert_eq!(document["interval_s"], serde_json::json!(5.0));
+    }
+
+    #[test]
+    fn audit_daemon_json_interval_s_is_the_new_interval_after_a_restored_run() {
+        // Restored entries were recorded a second apart; this run records
+        // every five seconds.
+        let mut ring = Ring::new(Duration::from_secs(60), Duration::from_secs(5));
+        for second in 1..=2u64 {
+            ring.push(RingEntry {
+                at: Duration::from_secs(second),
+                ..RingEntry::default()
+            });
+        }
+        let document = daemon_report(&ring, Duration::from_secs(5), Duration::from_secs(1));
+        assert_eq!(document["interval_s"], serde_json::json!(5.0));
+    }
+
+    #[test]
+    fn audit_daemon_json_ran_s_is_this_run_not_the_restored_timeline() {
+        // A recorder that restored a minute and then ran one interval reaches
+        // 61s in the ring but only ran for one second.
+        let mut ring = Ring::new(Duration::from_secs(60), Duration::from_secs(1));
+        for at in [60u64, 61] {
+            ring.push(RingEntry {
+                at: Duration::from_secs(at),
+                ..RingEntry::default()
+            });
+        }
+        let document = daemon_report(&ring, Duration::from_secs(1), Duration::from_secs(1));
+        assert_eq!(document["ran_s"], serde_json::json!(1.0));
+    }
+
+    #[test]
+    fn audit_daemon_json_intervals_detail_is_oldest_first() {
+        let mut ring = Ring::new(Duration::from_secs(60), Duration::from_secs(1));
+        for second in 1..=12u64 {
+            ring.push(RingEntry {
+                at: Duration::from_secs(second),
+                sched_p95_us: second * 100,
+                ..RingEntry::default()
+            });
+        }
+        let document = daemon_report(&ring, Duration::from_secs(1), Duration::from_secs(12));
+        let detail = document["intervals_detail"].as_array().unwrap();
+        assert_eq!(detail.len(), 10, "the report keeps the most recent ten");
+        let ats: Vec<f64> = detail
+            .iter()
+            .map(|entry| entry["at_s"].as_f64().unwrap())
+            .collect();
+        let expected: Vec<f64> = (3..=12).map(|second| second as f64).collect();
+        assert_eq!(ats, expected, "intervals_detail is oldest first");
     }
 }
