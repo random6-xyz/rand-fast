@@ -2,9 +2,12 @@
 
 ## Commands
 
-Every command observes one process ID (TGID) and its threads. Threads are
-found through `/proc/<pid>/task` and re-synchronized during collection. Use
-`fast --help` and `fast <command> --help` for all options.
+The observation commands — `diagnose`, `sched`, `cpu`, `io`, `off-cpu`,
+`memory`, `net`, and `daemon` — each observe one process ID (TGID) and its
+threads. Threads are found through `/proc/<pid>/task` and re-synchronized
+during collection. `incidents` observes nothing: it reads recorded bundles
+from a directory and takes `--dir`, not `--pid`. Use `fast --help` and
+`fast <command> --help` for all options.
 
 | Command | Purpose |
 | --- | --- |
@@ -18,11 +21,13 @@ found through `/proc/<pid>/task` and re-synchronized during collection. Use
 | `daemon` | Keep a rolling window and write incident bundles. |
 | `incidents` | Read, summarize, and export recorded incident bundles. |
 
-All commands take `--pid` and `--format text|json`. Single-shot commands
-except `diagnose` require `--duration`; `diagnose` defaults to `10s`. The
-daemon defaults to `0s`, meaning it runs until interrupted or the process
-exits. Durations accept values such as `10s` and `500ms`. `cpu --frequency`
-defaults to 99 Hz; `io --threshold` defaults to `10ms`.
+Every observation command takes `--pid`; every command takes `--format`
+(`text` or `json`, plus `markdown` for `incidents export`), and `incidents`
+takes `--dir` instead of `--pid`. Single-shot commands except `diagnose`
+require `--duration`; `diagnose` defaults to `10s`. The daemon defaults to
+`0s`, meaning it runs until interrupted or the process exits. Durations accept
+values such as `10s` and `500ms`. `cpu --frequency` defaults to 99 Hz;
+`io --threshold` defaults to `10ms`.
 
 `fast diagnose --progress` writes collection progress to stderr: a start
 line, one update per second, and one final status line (`complete`,

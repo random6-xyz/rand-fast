@@ -990,24 +990,28 @@ fn interval_lines(text: &mut String, interval: &Value) {
         "I/O unmatched",
         optional_count(interval.get("io_unmatched")),
     );
-    let retrans = interval
-        .get("retrans")
-        .and_then(Value::as_u64)
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "not available".to_string());
-    row(text, "retransmissions", retrans);
-    let tcp = match interval.get("tcp_available").and_then(Value::as_bool) {
-        Some(true) => "available".to_string(),
-        Some(false) => format!(
-            "unavailable ({})",
-            interval
-                .get("tcp_reason")
-                .and_then(Value::as_str)
-                .unwrap_or("no reason recorded")
-        ),
-        None => "not recorded".to_string(),
-    };
-    row(text, "TCP attribution", tcp);
+    row(
+        text,
+        "retransmissions",
+        optional_count(interval.get("retrans")),
+    );
+    row(
+        text,
+        "TCP attribution",
+        optional_flag(interval.get("tcp_available"), |available| {
+            if available {
+                "available".to_string()
+            } else {
+                format!(
+                    "unavailable ({})",
+                    interval
+                        .get("tcp_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("no reason recorded")
+                )
+            }
+        }),
+    );
     row(
         text,
         "network RTT p95",
@@ -1081,6 +1085,16 @@ fn optional_count(value: Option<&Value>) -> String {
     value
         .and_then(Value::as_u64)
         .map(|value| value.to_string())
+        .unwrap_or_else(|| "not measured".to_string())
+}
+
+/// A flag the interval may not have recorded. An absent key reads
+/// "not measured" like every other optional row, so a damaged or older
+/// interval is never reported as one that proved the target had no sockets.
+fn optional_flag(value: Option<&Value>, render: impl FnOnce(bool) -> String) -> String {
+    value
+        .and_then(Value::as_bool)
+        .map(render)
         .unwrap_or_else(|| "not measured".to_string())
 }
 
@@ -2062,6 +2076,48 @@ mod tests {
         assert_eq!(
             interval_row(&exported, "recorder cost"),
             "CPU not measured, memory not measured"
+        );
+    }
+
+    #[test]
+    fn audit_missing_interval_keys_read_not_measured() {
+        // retrans and tcp_available are optional keys like the rest of the
+        // interval: a bundle written before they existed must read "not
+        // measured", never "not available"/"not recorded" or a zero.
+        let t = Temp::new();
+        let dir = write_bundle(
+            &t.0,
+            "incident-000000001000s",
+            Some(now_minus(60.0)),
+            &[],
+            true,
+        );
+        edit_manifest(&dir, |manifest| {
+            manifest["interval"] = serde_json::json!({});
+        });
+        let resolved = resolve(&t.0, "latest").unwrap();
+        let text = report_text(&resolved.incident, &resolved.documents, "path");
+        assert_eq!(interval_row(&text, "retransmissions"), "not measured");
+        assert_eq!(interval_row(&text, "TCP attribution"), "not measured");
+        // A recorded flag still renders as recorded.
+        edit_manifest(&dir, |manifest| {
+            manifest["interval"]["tcp_available"] = serde_json::json!(false);
+            manifest["interval"]["tcp_reason"] = serde_json::json!("no sockets");
+            manifest["interval"]["retrans"] = serde_json::json!(3);
+        });
+        let resolved = resolve(&t.0, "latest").unwrap();
+        let text = report_text(&resolved.incident, &resolved.documents, "path");
+        assert_eq!(interval_row(&text, "retransmissions"), "3");
+        assert_eq!(
+            interval_row(&text, "TCP attribution"),
+            "unavailable (no sockets)"
+        );
+        // The markdown export renders the same rows through the same helper.
+        let exported = markdown(&resolved.incident, &resolved.documents);
+        assert_eq!(interval_row(&exported, "retransmissions"), "3");
+        assert_eq!(
+            interval_row(&exported, "TCP attribution"),
+            "unavailable (no sockets)"
         );
     }
 
