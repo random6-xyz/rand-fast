@@ -330,6 +330,14 @@ fn score_lock(evidence: &Evidence) -> Option<Severity> {
 /// Every measurement is gated on its own evidence. An unavailable TCP signal
 /// contributes nothing instead of contributing zero, so "not measured" cannot
 /// look like "measured healthy".
+///
+/// The three TCP terms are also gated on `tcp_available`: without ownership
+/// evidence the kernel's samples describe connections the target may not hold,
+/// and the report publishes them as null. `collect_evidence` drops them before
+/// they get here; gating again keeps an evidence set built elsewhere (the
+/// recorder's interval history) from ranking a number the document says was
+/// not measured. The off-CPU socket wait is measured independently of
+/// attribution, so it is ranked either way.
 fn score_network(evidence: &Evidence) -> Option<Severity> {
     let wait = if evidence.offcpu_samples > 0 {
         wait_severity(
@@ -340,9 +348,10 @@ fn score_network(evidence: &Evidence) -> Option<Severity> {
     } else {
         0.0
     };
+    let tcp = evidence.tcp_available;
     let rtt = evidence
         .net_rtt_p95_us
-        .filter(|_| evidence.net_samples > 0)
+        .filter(|_| tcp && evidence.net_samples > 0)
         .map_or(0.0, |value| {
             ramp(
                 value as f64,
@@ -350,20 +359,26 @@ fn score_network(evidence: &Evidence) -> Option<Severity> {
                 threshold::NETWORK_RTT_P95_US as f64 * 5.0,
             )
         });
-    let retrans = evidence.retrans_per_second.map_or(0.0, |value| {
-        ramp(
-            value,
-            threshold::NETWORK_RETRANS_PER_S * 0.5,
-            threshold::NETWORK_RETRANS_PER_S,
-        )
-    });
-    let connect = evidence.net_connect_p95_us.map_or(0.0, |value| {
-        ramp(
-            value as f64,
-            threshold::NETWORK_CONNECT_P95_US as f64,
-            threshold::NETWORK_CONNECT_P95_US as f64 * 5.0,
-        )
-    });
+    let retrans = evidence
+        .retrans_per_second
+        .filter(|_| tcp)
+        .map_or(0.0, |value| {
+            ramp(
+                value,
+                threshold::NETWORK_RETRANS_PER_S * 0.5,
+                threshold::NETWORK_RETRANS_PER_S,
+            )
+        });
+    let connect = evidence
+        .net_connect_p95_us
+        .filter(|_| tcp)
+        .map_or(0.0, |value| {
+            ramp(
+                value as f64,
+                threshold::NETWORK_CONNECT_P95_US as f64,
+                threshold::NETWORK_CONNECT_P95_US as f64 * 5.0,
+            )
+        });
     let severity = wait.max(rtt).max(retrans).max(connect);
     if severity <= 0.0 {
         return None;
@@ -870,13 +885,26 @@ mod tests {
 
     #[test]
     fn unavailable_tcp_is_not_scored_even_with_stale_values() {
+        // Without attribution the report publishes every TCP measurement as
+        // null, so stale numbers in the evidence - from an interval restored
+        // out of history, or from a caller that did not gate them - describe
+        // connections the target may not own and cannot rank a cause.
         let evidence = Evidence {
             net_samples: 20_000,
+            retransmissions: 500,
+            retrans_per_second: Some(40.0),
+            net_rtt_p95_us: Some(200_000),
+            net_connect_p95_us: Some(200_000),
+            net_connects: 10,
             retrans_ratio: Some(0.9),
             tcp_available: false,
             ..idle()
         };
-        assert!(!score(&evidence).iter().any(|d| d.cause == "Network"));
+        assert!(
+            !score(&evidence).iter().any(|d| d.cause == "Network"),
+            "{:?}",
+            score(&evidence)
+        );
     }
 
     #[test]

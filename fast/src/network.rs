@@ -628,6 +628,23 @@ impl<'a> NetReport<'a> {
         }
     }
 
+    /// Builds a report whose attribution is unavailable while its handshakes
+    /// were counted, which is what a run without ownership evidence still
+    /// measures: connect events do not need a known owner.
+    #[cfg(test)]
+    pub fn for_test_without_ownership(
+        stats: &'a NetStats,
+        counters: &'a crate::tcp::TcpCounters,
+        elapsed: Duration,
+    ) -> NetReport<'a> {
+        let connect_available = stats.connects() > 0;
+        NetReport {
+            connect_available,
+            connect_reason: (!connect_available).then(|| "no handshake measured".to_string()),
+            ..Self::for_test(stats, counters, elapsed)
+        }
+    }
+
     /// Connections removed because the target stopped holding the socket.
     pub fn excluded(&self) -> u64 {
         self.collector.map_or(0, TcpCollector::excluded)
