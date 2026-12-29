@@ -650,7 +650,12 @@ pub struct MemoryJson {
     pub minor_faults_per_s: f64,
     /// Major faults per second, from process accounting.
     pub major_faults_per_s: f64,
-    /// Swap in use at the end of the window.
+    /// Swap in use at the end of the window, not the window's peak.
+    ///
+    /// `Rates::swap_kb` is the high-water mark and stays behind
+    /// `Rates::swap_delta_kb`, the growth signal the verdict is built from;
+    /// publishing it here made a window that freed swap report the old high
+    /// value as the current usage.
     pub swap_bytes: u64,
 }
 
@@ -678,7 +683,7 @@ pub fn memory_json(
         kernel_reclaims: last.kernel.reclaims,
         minor_faults_per_s: rates.minor_per_s,
         major_faults_per_s: rates.major_per_s,
-        swap_bytes: rates.swap_kb.saturating_mul(1024),
+        swap_bytes: last.swap_kb.saturating_mul(1024),
     }
 }
 
@@ -888,12 +893,31 @@ mod tests {
             swap_kb: 4,
             ..Rates::default()
         };
-        let value = value_of(&memory_json(
-            Some(&rates),
-            false,
-            &crate::memory::Sample::default(),
-        ));
+        let last = crate::memory::Sample {
+            swap_kb: 4,
+            ..crate::memory::Sample::default()
+        };
+        let value = value_of(&memory_json(Some(&rates), false, &last));
         assert_eq!(value["swap_bytes"], serde_json::json!(4096));
+    }
+
+    #[test]
+    fn memory_json_reports_swap_in_use_at_the_end_not_the_window_peak() {
+        // `Rates::swap_kb` is the window's high-water mark and feeds the
+        // growth signal; `swap_bytes` is documented as the swap in use at the
+        // end of the window, so a window that freed swap must not publish the
+        // earlier high value as the current usage.
+        let rates = Rates {
+            swap_kb: 8_192,
+            swap_start_kb: 8_192,
+            ..Rates::default()
+        };
+        let last = crate::memory::Sample {
+            swap_kb: 2_048,
+            ..crate::memory::Sample::default()
+        };
+        let value = value_of(&memory_json(Some(&rates), false, &last));
+        assert_eq!(value["swap_bytes"], serde_json::json!(2_097_152));
     }
 
     #[test]

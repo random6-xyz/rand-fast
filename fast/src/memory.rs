@@ -240,6 +240,11 @@ pub struct Rates {
     /// Highest full PSI seen in the window.
     pub psi_full_pct: f32,
     /// Highest swap usage in the window, in KiB.
+    ///
+    /// This is the window's high-water mark, kept as the baseline for
+    /// `swap_delta_kb`; the swap in use at the end of the window is
+    /// `Sample::swap_kb` of the last sample, and that is what a report
+    /// publishes as current usage.
     pub swap_kb: u64,
     /// Swap usage at the start of the window, in KiB.
     pub swap_start_kb: u64,
@@ -412,11 +417,22 @@ fn print_report(
             "unavailable (kernel built without CONFIG_PSI)".to_string()
         }
     );
-    println!(
+    println!("{}", swap_row(&rates, last));
+}
+
+/// The text report's swap row.
+///
+/// "swap used" is the reading at the end of the window, so a window in which
+/// swap was freed reports what is left rather than the high-water mark it
+/// passed through. That high-water mark (`Rates::swap_kb`) is only the input
+/// to the growth signal `Rates::swap_delta_kb`, which is why the row prints
+/// the end reading and the growth, not the maximum.
+fn swap_row(rates: &Rates, last: &Sample) -> String {
+    format!(
         "  swap used: {} KiB ({} KiB new over the window)",
-        rates.swap_kb,
+        last.swap_kb,
         rates.swap_delta_kb()
-    );
+    )
 }
 
 /// Documented thresholds for the memory verdict.
@@ -701,6 +717,42 @@ mod tests {
         assert!(rates.fault_rates_available);
         assert_eq!(rates.minor_per_s, 50.0);
         assert_eq!(rates.major_per_s, 3.0);
+    }
+
+    #[test]
+    fn swap_row_reports_the_end_reading_not_the_window_peak() {
+        // Swap that was resident when collection started and freed during the
+        // window must be reported as what is left at the end, not as the
+        // high-water mark the window passed through.
+        let rates = Rates {
+            swap_kb: 8_192,
+            swap_start_kb: 8_192,
+            ..Rates::default()
+        };
+        let last = Sample {
+            swap_kb: 2_048,
+            ..Sample::default()
+        };
+        let row = swap_row(&rates, &last);
+        assert!(row.contains("swap used: 2048 KiB"), "{row}");
+        assert!(!row.contains("8192 KiB"), "{row}");
+    }
+
+    #[test]
+    fn swap_row_reports_growth_over_the_window() {
+        let rates = Rates {
+            swap_kb: 4_096,
+            swap_start_kb: 1_024,
+            ..Rates::default()
+        };
+        let last = Sample {
+            swap_kb: 4_096,
+            ..Sample::default()
+        };
+        assert_eq!(
+            swap_row(&rates, &last),
+            "  swap used: 4096 KiB (3072 KiB new over the window)"
+        );
     }
 
     #[test]
