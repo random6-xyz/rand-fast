@@ -139,6 +139,14 @@ the elapsed value is what places it inside its own recording. Bundles written
 before v0.4.0 have no wall clock, and readers report it as absent rather than
 estimating it.
 
+A bundle's directory name is a wall-clock millisecond stamp, and restore and
+rotation order bundles by the recorded wall-clock time with the name as the
+tie-break and the fallback for bundles without one. The elapsed timeline
+restarts after a `--restore false` run, so ordering by elapsed time would put
+that run's newest bundles before every older one; the wall clock keeps names,
+restoration, and rotation in write order across runs. Legacy elapsed-timeline
+names remain readable and sort before wall-clock names.
+
 The manifest's `interval` is the interval that tripped the trigger, in the same
 shape as an entry of `intervals.json`. From v0.4.0 it carries `cpu_percent`
 as an additive v2 field: the same value that interval has in `intervals.json`,
@@ -175,12 +183,12 @@ root daemon's output.
 
 `--max-disk-bytes` defaults to `512m`; `--max-incidents` defaults to off. Both
 caps are checked after writing an incident and are **soft ceilings**. When the
-directory is over either cap, the oldest bundles are removed first and the
-incident that just triggered is never removed. Rotation only deletes bundles it
-can prove it owns. Legacy bundles and unrelated files are counted but not
-deleted; an oversized incident, unreadable entry, interrupted bundle, or
-rotation failure can also leave the directory over the cap. The recorder warns
-when the size cannot be fully verified.
+directory is over either cap, the oldest bundles by recorded wall-clock time
+are removed first and the incident that just triggered is never removed.
+Rotation only deletes bundles it can prove it owns. Legacy bundles and
+unrelated files are counted but not deleted; an oversized incident, unreadable
+entry, interrupted bundle, or rotation failure can also leave the directory
+over the cap. The recorder warns when the size cannot be fully verified.
 
 ### Upgrading existing installations
 

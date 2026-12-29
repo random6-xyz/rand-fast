@@ -88,6 +88,43 @@ fn entries(dir: &File) -> Result<Vec<std::ffi::OsString>> {
     fs::read_dir(path)?.map(|e| Ok(e?.file_name())).collect()
 }
 
+/// The wall clock a bundle recorded, when its manifest carries one.
+///
+/// Bundles written before wall clocks existed, damaged manifests, and
+/// manifests written by a newer schema all yield `None`; callers then fall
+/// back to the name order.
+fn recorded_at_unix_s(dir: &File) -> Option<f64> {
+    let file = openat(dir, OsStr::new(MANIFEST), libc::O_RDONLY | libc::O_NONBLOCK).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(64 * 1024).read_to_string(&mut text).ok()?;
+    let manifest: Value = serde_json::from_str(&text).ok()?;
+    manifest
+        .get("recorded_at_unix_s")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+}
+
+/// Orders bundles oldest first: recorded wall clock, then name.
+///
+/// A bundle without a recorded wall clock sorts before one with it, as it
+/// does for the reader, and ties within one second fall back to the name,
+/// which is a millisecond stamp.
+fn oldest_first(left: (Option<f64>, &OsStr), right: (Option<f64>, &OsStr)) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (left.0, right.0) {
+        (Some(left_at), Some(right_at)) => left_at
+            .partial_cmp(&right_at)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| left.1.cmp(right.1)),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => left.1.cmp(right.1),
+    }
+}
+
 /// A lower bound when an entry cannot be safely inspected.
 #[derive(Default)]
 struct MeasuredSize {
@@ -233,17 +270,22 @@ impl Output {
                 .context("incident size overflow")?;
             unknown |= measured.unknown;
             if let Ok(Some(size)) = self.inspect(&name) {
-                bundles.push((name, size));
+                let recorded = self.recorded_at_unix_s(&name);
+                bundles.push((name, size, recorded));
             }
         }
-        // `bundles` is in name order, which is time order: the stamp is
-        // zero-padded seconds. Both caps remove from the same end, so the
-        // newest incident and the window leading to it are the last to go.
+        // Oldest first by recorded wall clock, then by name. The wall clock
+        // places bundles from different runs in time even when a
+        // `--restore false` run restarts the elapsed timeline in the name;
+        // the name breaks ties inside one second and orders legacy bundles.
+        // Both caps remove from the same end, so the newest incident and the
+        // window leading to it are the last to go.
+        bundles.sort_by(|left, right| oldest_first((left.2, &left.0), (right.2, &right.0)));
         let mut alive = vec![true; bundles.len()];
         let mut removed_by_count = 0usize;
         if let Some(max_count) = max_count {
             let mut excess = bundles.len().saturating_sub(max_count);
-            for (index, (name, size)) in bundles.iter().enumerate() {
+            for (index, (name, size, _)) in bundles.iter().enumerate() {
                 if excess == 0 {
                     break;
                 }
@@ -263,7 +305,7 @@ impl Output {
             }
         }
         let mut removed_by_bytes = 0usize;
-        for (index, (name, size)) in bundles.iter().enumerate() {
+        for (index, (name, size, _)) in bundles.iter().enumerate() {
             if !alive[index] {
                 continue;
             }
@@ -290,6 +332,10 @@ impl Output {
             removed_by_bytes,
             kept: alive.iter().filter(|alive| **alive).count(),
         })
+    }
+    fn recorded_at_unix_s(&self, name: &OsStr) -> Option<f64> {
+        let dir = open_dir(&self.dir, name).ok()?;
+        recorded_at_unix_s(&dir)
     }
     fn inspect(&self, name: &OsStr) -> Result<Option<u64>> {
         let Some(name_str) = name.to_str() else {
@@ -349,9 +395,8 @@ impl Output {
         unlinkat(&self.dir, name, libc::AT_REMOVEDIR)
     }
     pub(super) fn read_latest(&self, max_bytes: u64) -> Result<Option<String>> {
-        let mut names = entries(&self.dir)?;
-        names.sort();
-        for name in names.into_iter().rev() {
+        let mut candidates = Vec::new();
+        for name in entries(&self.dir)? {
             let Ok(dir) = open_dir(&self.dir, &name) else {
                 continue;
             };
@@ -374,6 +419,15 @@ impl Output {
             {
                 continue;
             }
+            let recorded = recorded_at_unix_s(&dir);
+            candidates.push((name, recorded, dir));
+        }
+        // Newest first by recorded wall clock, then name, so a bundle from a
+        // `--restore false` run is not hidden behind an older elapsed stamp.
+        // The bundle directory stays open from the check above, so the bundle
+        // read here is the one that was checked.
+        candidates.sort_by(|left, right| oldest_first((left.1, &left.0), (right.1, &right.0)));
+        for (_, _, dir) in candidates.into_iter().rev() {
             let Ok(file) = openat(
                 &dir,
                 OsStr::new(INTERVALS),
@@ -712,6 +766,73 @@ mod tests {
         assert_eq!(state.removed_by_bytes, 2);
         assert_eq!(state.kept, 1);
         assert!(t.0.join("incident-000000003000s").exists());
+    }
+
+    fn complete_bundle(
+        output: &Output,
+        stamp: &str,
+        recorded_at_unix_s: Option<f64>,
+        intervals: &str,
+    ) -> String {
+        let bundle = output.create(stamp).unwrap();
+        bundle.write(COMPLETE, "{}").unwrap();
+        bundle.write(INTERVALS, intervals).unwrap();
+        if let Some(recorded) = recorded_at_unix_s {
+            bundle
+                .write(
+                    MANIFEST,
+                    &serde_json::json!({ "recorded_at_unix_s": recorded }).to_string(),
+                )
+                .unwrap();
+        }
+        bundle.name().to_string()
+    }
+
+    #[test]
+    fn restore_and_rotation_order_by_recorded_wall_clock_over_elapsed_names() {
+        // Two v0.4-era bundles named by elapsed timelines: the later run
+        // restarted at 10s, so its name sorts before the 1000s bundle even
+        // though its manifest says it was recorded later.
+        let t = Temp::new();
+        let output = Output::open(&t.0).unwrap();
+        let old = complete_bundle(&output, "000000001000s", Some(1_000.0), r#"["old"]"#);
+        let new = complete_bundle(&output, "000000000010s", Some(2_000.0), r#"["new"]"#);
+
+        assert_eq!(
+            output.read_latest(1024).unwrap(),
+            Some(r#"["new"]"#.to_string()),
+            "restore must pick the bundle with the latest wall clock"
+        );
+        let state = output.rotate(u64::MAX, Some(1), &new).unwrap();
+        assert_eq!(state.removed_by_count, 1);
+        assert!(
+            !t.0.join(&old).exists(),
+            "the older wall clock is removed first"
+        );
+        assert!(t.0.join(&new).exists());
+    }
+
+    #[test]
+    fn restore_breaks_a_wall_clock_tie_by_name_and_falls_back_without_one() {
+        let t = Temp::new();
+        let output = Output::open(&t.0).unwrap();
+        complete_bundle(&output, "000000000010s", Some(2_000.0), r#"["older"]"#);
+        complete_bundle(&output, "1766000000001s", Some(2_000.0), r#"["newer"]"#);
+        assert_eq!(
+            output.read_latest(1024).unwrap(),
+            Some(r#"["newer"]"#.to_string()),
+            "the wall-clock name breaks a same-second tie"
+        );
+
+        let t = Temp::new();
+        let output = Output::open(&t.0).unwrap();
+        complete_bundle(&output, "000000001000s", None, r#"["old"]"#);
+        complete_bundle(&output, "000000002000s", None, r#"["new"]"#);
+        assert_eq!(
+            output.read_latest(1024).unwrap(),
+            Some(r#"["new"]"#.to_string()),
+            "bundles without a wall clock keep the name order"
+        );
     }
 
     #[test]

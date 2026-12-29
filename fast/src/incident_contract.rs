@@ -32,6 +32,17 @@ pub(crate) fn stamp(at: Duration) -> String {
     format!("{:0STAMP_WIDTH$}{STAMP_SEPARATOR}", at.as_millis())
 }
 
+/// Zero-pad a wall-clock millisecond count for a bundle name.
+///
+/// A run started with `--restore false` begins its elapsed timeline again, so
+/// an elapsed stamp would sort its new bundles before every older one. The
+/// wall clock keeps names in write order across runs. Unix milliseconds are
+/// thirteen digits today and therefore sort after every twelve-digit elapsed
+/// name, which keeps legacy bundles older than new ones.
+pub(crate) fn wall_stamp(unix_ms: u128) -> String {
+    format!("{:0STAMP_WIDTH$}{STAMP_SEPARATOR}", unix_ms)
+}
+
 pub(crate) fn bundle_name(stamp: &str, suffix: usize) -> String {
     if suffix == 1 {
         format!("{PREFIX}{stamp}")
